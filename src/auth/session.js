@@ -352,20 +352,30 @@ export function createCardSession({
   }
 
   async function saveCard(card, clientId) {
-    if (!token) throw new ApiError(401, 'AUTH_REQUIRED', '请先登录');
+    const expectedGroupId = current?.group.id;
+    if (!token || !expectedGroupId) throw new ApiError(401, 'AUTH_REQUIRED', '请先登录');
     const { data } = await request('/api/cards', {
       method: 'POST',
-      body: { ...card, clientId },
+      body: { ...card, clientId, expectedGroupId },
       timeout: DELIVERY_TIMEOUT,
     });
+    if (data.groupId !== expectedGroupId || current?.group.id !== expectedGroupId) {
+      await refresh(true);
+      throw new ApiError(409, 'GROUP_CONTEXT_CHANGED', '分组已变化，请确认当前分组后重新投递');
+    }
     return mergeCard(data.card);
+  }
+
+  function applyGroupSession(data) {
+    const next = applySession(data);
+    broadcast({ type: 'group', token });
+    connectEvents();
+    return next;
   }
 
   async function createGroup(name) {
     const { data } = await request('/api/admin/groups', { method: 'POST', body: { name } });
-    const next = applySession(data);
-    connectEvents();
-    return next;
+    return applyGroupSession(data);
   }
 
   async function listAdminGroups() {
@@ -382,10 +392,6 @@ export function createCardSession({
 
   async function deleteAdminGroup(groupId, confirmName) {
     return (await request('/api/admin/groups', { method: 'DELETE', body: { groupId, confirmName } })).data;
-  }
-
-  async function updateAdminMemberRole({ userId, groupId, role }) {
-    return (await request('/api/admin/members', { method: 'PATCH', body: { userId, groupId, role } })).data;
   }
 
   async function removeAdminMember({ userId, groupId }) {
@@ -413,16 +419,12 @@ export function createCardSession({
 
   async function switchGroup(groupId) {
     const { data } = await request('/api/profile/group', { method: 'PUT', body: { groupId } });
-    const next = applySession(data);
-    connectEvents();
-    return next;
+    return applyGroupSession(data);
   }
 
   async function joinGroup(inviteCode) {
     const { data } = await request('/api/profile/groups', { method: 'POST', body: { inviteCode } });
-    const next = applySession(data);
-    connectEvents();
-    return next;
+    return applyGroupSession(data);
   }
 
   function removeCard(cardId) {
@@ -431,12 +433,14 @@ export function createCardSession({
     emitCards(current.cards);
   }
 
-  async function refresh() {
+  async function refresh(external = false) {
     if (!token || destroyed) return null;
     const sequence = ++refreshSequence;
     const { data } = await request('/api/session');
     if (sequence !== refreshSequence) throw staleError();
-    return applySession(data, {});
+    const next = applySession(data, {});
+    if (external) onExternalSession(next);
+    return next;
   }
 
   async function updateProfile(displayName) {
@@ -558,6 +562,8 @@ export function createCardSession({
       }
       if (!active()) return;
       onStatus('offline', current);
+      try { await refresh(true); } catch {}
+      if (!active()) return;
       await new Promise((resolve) => {
         retryResolve = resolve;
         retryTimer = setTimeout(() => { retryTimer = null; retryResolve = null; resolve(); }, 2500);
@@ -596,6 +602,18 @@ export function createCardSession({
     }
   }
 
+  async function externalGroup(groupToken) {
+    if (destroyed || groupToken !== token) return;
+    invalidate();
+    current = null;
+    emitCards([]);
+    onExternalLogout(null, true);
+    onStatus('connecting');
+    try { await restore(true); } catch (error) {
+      if (error.code !== 'STALE_REQUEST') onStatus('offline');
+    }
+  }
+
   function onStorage(event) {
     if (event.key !== TOKEN_KEY) return;
     if (event.newValue) void externalSession(event.newValue);
@@ -608,6 +626,7 @@ export function createCardSession({
       channel = new BroadcastChannel('river-post-session-v1');
       channel.addEventListener('message', (event) => {
         if (event.data?.type === 'session') void externalSession(event.data.token);
+        else if (event.data?.type === 'group') void externalGroup(event.data.token);
         else if (event.data?.type === 'logout') externalLogout(event.data.token);
       });
     } catch { channel = null; }
@@ -630,7 +649,6 @@ export function createCardSession({
     readAdminGroup,
     renameAdminGroup,
     deleteAdminGroup,
-    updateAdminMemberRole,
     removeAdminMember,
     resetAdminUserPassword,
     deleteAdminUser,

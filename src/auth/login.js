@@ -6,7 +6,7 @@ import { assetUrl } from '../config.js';
 const EYE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>';
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const DESCRIPTIONS = {
-  displayName: '用于登录，也作为贺卡的默认署名',
+  displayName: '用于登录',
   password: '使用已登记的密码',
   inviteCode: '邀请码只能使用一次，注册后加入邀请人所在分组',
   newPassword: '8–64 位，同时包含大写字母、小写字母和数字',

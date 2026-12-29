@@ -367,13 +367,6 @@ textarea.cc-input {
   line-height: 28px;
 }
 
-.cc-field-note {
-  margin: 6px 0 0;
-  color: var(--card-muted);
-  font-size: 11px;
-  line-height: 1.5;
-}
-
 .cc-error {
   margin: 7px 0 0;
   color: var(--card-danger);

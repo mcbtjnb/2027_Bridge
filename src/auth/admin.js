@@ -6,7 +6,20 @@ const TABS = [
   ['members', '成员'],
   ['cards', '贺卡'],
   ['invitations', '邀请记录'],
+  ['audit', '操作记录'],
 ];
+const AUDIT_EVENT_LABELS = {
+  card_create: '投递贺卡',
+  card_delete: '撤下贺卡',
+  group_create: '创建分组',
+  group_rename: '重命名分组',
+  group_delete: '删除分组',
+  user_rename: '修改用户名',
+  user_delete: '删除账号',
+  member_remove: '移出成员',
+  password_reset: '重置密码',
+  invite_rotate: '轮换邀请码',
+};
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
 let instanceCount = 0;
 
@@ -19,8 +32,27 @@ function h(tag, className = '', text = '') {
 
 function metaField(label, value) {
   const field = h('div', 'admin-meta-field');
-  field.append(h('dt', '', label), h('dd', '', value));
+  const dd = h('dd');
+  if (value && typeof value.nodeType === 'number') dd.append(value);
+  else dd.textContent = value == null ? '' : String(value);
+  field.append(h('dt', '', label), dd);
   return field;
+}
+
+function isDeletedGroup(group) {
+  return Boolean(group?.deletedAt);
+}
+
+function isWithdrawnCard(card) {
+  return Boolean(card?.deletedAt);
+}
+
+function shortHash(value) {
+  return String(value || '').slice(0, 12) || '—';
+}
+
+function accountLabel(name, id) {
+  return id ? `${name || '未知账号'}（ID：${id}）` : (name || '未知账号');
 }
 
 function focusNode(node) {
@@ -116,6 +148,11 @@ export function createAdminPanel({
           <div class="admin-invite-list" data-admin-invite-list></div>
           <p class="admin-status" data-admin-invites-status role="status" aria-live="polite"></p>
         </section>
+        <section class="admin-panel" role="tabpanel" id="${uid}-panel-audit" aria-labelledby="${uid}-tab-audit" data-admin-panel="audit" hidden>
+          <p class="admin-help" data-admin-audit-desc></p>
+          <div class="admin-audit-list" data-admin-audit-list></div>
+          <p class="admin-status" data-admin-audit-status role="status" aria-live="polite"></p>
+        </section>
       </div>
     </section>`;
   root.append(trigger, overlay);
@@ -142,6 +179,9 @@ export function createAdminPanel({
   const invitesDesc = q('[data-admin-invites-desc]');
   const invitesList = q('[data-admin-invite-list]');
   const invitesStatus = q('[data-admin-invites-status]');
+  const auditDesc = q('[data-admin-audit-desc]');
+  const auditList = q('[data-admin-audit-list]');
+  const auditStatus = q('[data-admin-audit-status]');
 
   let current = null;
   let openState = false;
@@ -167,7 +207,7 @@ export function createAdminPanel({
   }
 
   function clearPanelStatuses() {
-    [createStatus, groupsStatus, membersStatus, cardsStatus, invitesStatus].forEach((node) => setStatus(node));
+    [createStatus, groupsStatus, membersStatus, cardsStatus, invitesStatus, auditStatus].forEach((node) => setStatus(node));
   }
 
   function actionButton(label, onClick, className = 'admin-btn') {
@@ -194,7 +234,7 @@ export function createAdminPanel({
   function renderGroupOptions() {
     const previous = groupSelect.value;
     const options = groups.map((group) => {
-      const option = h('option', '', group.name);
+      const option = h('option', '', group.deletedAt ? `${group.name}（已删除）` : group.name);
       option.value = group.id;
       return option;
     });
@@ -207,16 +247,65 @@ export function createAdminPanel({
     renderGroupSummary();
   }
 
+  function isSelectedGroupDeleted() {
+    if (detail?.group?.id === selectedGroupId && isDeletedGroup(detail.group)) return true;
+    return isDeletedGroup(groups.find((group) => group.id === selectedGroupId));
+  }
+
   function renderGroupSummary() {
+    const summary = groups.find((group) => group.id === selectedGroupId);
     if (detail && detail.group && detail.group.id === selectedGroupId) {
       const members = Array.isArray(detail.members) ? detail.members.length : 0;
-      const cards = Array.isArray(detail.cards) ? detail.cards.length : 0;
-      groupSummary.textContent = `正在管理：${detail.group.name}（${members} 名成员 · ${cards} 张贺卡）`;
+      const allCards = Array.isArray(detail.cards) ? detail.cards : [];
+      const currentCards = allCards.filter((card) => !isWithdrawnCard(card)).length;
+      const archivedCards = allCards.length - currentCards;
+      const deleted = isDeletedGroup(detail.group) || isDeletedGroup(summary);
+      groupSummary.textContent = deleted
+        ? `正在查看：${detail.group.name}（已删除分组 · 当前卡 ${currentCards} 张 · 已撤下 ${archivedCards} 张）`
+        : `正在管理：${detail.group.name}（${members} 名成员 · 当前卡 ${currentCards} 张 · 已撤下 ${archivedCards} 张）`;
     } else if (selectedGroupId) {
-      groupSummary.textContent = `正在管理：${groupNameOf(selectedGroupId)}`;
+      const name = summary?.name || groupNameOf(selectedGroupId);
+      const currentCards = summary?.cardCount ?? '—';
+      const archivedCards = summary?.archivedCardCount ?? '—';
+      groupSummary.textContent = isDeletedGroup(summary)
+        ? `正在查看：${name}（已删除分组 · 当前卡 ${currentCards} 张 · 已撤下 ${archivedCards} 张）`
+        : `正在管理：${name}（当前卡 ${currentCards} 张 · 已撤下 ${archivedCards} 张）`;
     } else {
       groupSummary.textContent = '';
     }
+  }
+
+  function copyableId(value) {
+    const text = String(value || '');
+    const wrap = h('span', 'admin-id-value');
+    const code = h('code', 'admin-account-id', text);
+    code.tabIndex = 0;
+    const btn = h('button', 'admin-btn admin-btn-small admin-btn-quiet', '复制');
+    btn.type = 'button';
+    btn.addEventListener('click', async () => {
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {}
+      }
+      if (copied) {
+        btn.textContent = '已复制';
+      } else {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(code);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } catch {}
+        btn.textContent = '请手动复制';
+      }
+      setTimeout(() => { if (btn.isConnected) btn.textContent = '复制'; }, 2000);
+    });
+    wrap.append(code, btn);
+    return wrap;
   }
 
   function renderInviteResult() {
@@ -395,95 +484,116 @@ export function createAdminPanel({
     groupList.replaceChildren();
     const summaryById = new Map(groups.map((group) => [group.id, group]));
 
-    const list = groups.length ? groups : (detail?.group ? [{ ...detail.group, memberCount: detail.members?.length, cardCount: detail.cards?.length }] : []);
+    const list = groups.length ? groups : (detail?.group ? [{
+      ...detail.group,
+      memberCount: detail.members?.length,
+      cardCount: (detail.cards || []).filter((card) => !isWithdrawnCard(card)).length,
+      archivedCardCount: (detail.cards || []).filter(isWithdrawnCard).length,
+    }] : []);
     if (!list.length) {
       groupList.append(h('div', 'admin-empty', loading ? '正在加载分组列表…' : '暂时没有可管理的分组。'));
       return;
     }
     list.forEach((group) => {
+      const deleted = isDeletedGroup(group);
+      const selected = group.id === selectedGroupId;
       const item = h('article', 'admin-item');
-      if (group.id === selectedGroupId) item.classList.add('is-selected');
+      if (selected) item.classList.add('is-selected');
       const head = h('div', 'admin-item-head');
       head.append(h('h3', 'admin-item-title', group.name));
-      if (group.id === selectedGroupId) head.append(h('span', 'admin-badge admin-badge-accent', '当前管理'));
+      if (deleted) head.append(h('span', 'admin-badge admin-badge-muted', '已删除'));
+      if (selected) head.append(h('span', 'admin-badge admin-badge-accent', deleted ? '当前查看' : '当前管理'));
       const meta = h('dl', 'admin-meta');
       meta.append(
         metaField('成员数', String(group.memberCount ?? '—')),
-        metaField('贺卡数', String(group.cardCount ?? '—')),
+        metaField('当前卡数', String(group.cardCount ?? '—')),
+        metaField('撤卡数', String(group.archivedCardCount ?? '—')),
       );
+      if (group.createdAt) meta.append(metaField('创建时间', formatTime(group.createdAt)));
+      if (deleted) {
+        meta.append(
+          metaField('删除时间', formatTime(group.deletedAt)),
+          metaField('删除操作人', accountLabel(group.deletedByAccount?.name, group.deletedByAccount?.id)),
+        );
+      }
       const actions = h('div', 'admin-actions');
-      const selectBtn = actionButton(group.id === selectedGroupId ? '正在管理此分组' : '选择管理', () => {
-        if (group.id !== selectedGroupId) switchGroup(group.id);
+      const selectBtn = actionButton(selected ? (deleted ? '正在查看历史' : '正在管理此分组') : (deleted ? '查看历史' : '选择管理'), () => {
+        if (!selected) switchGroup(group.id);
       });
-      selectBtn.disabled = group.id === selectedGroupId || actionPending;
+      selectBtn.disabled = selected || actionPending;
       delete selectBtn.dataset.adminAction;
-      const slot = h('div', 'admin-inline-slot');
-      slot.hidden = true;
-      const renameBtn = actionButton('重命名', () => {
-        const form = h('form', 'admin-confirm');
-        form.noValidate = true;
-        form.append(h('p', 'admin-confirm-title', `重命名「${group.name}」`));
-        const label = h('label', 'admin-label', '新分组名称');
-        const input = h('input', 'admin-input');
-        input.type = 'text';
-        input.required = true;
-        input.maxLength = 32;
-        input.value = group.name;
-        label.append(input);
-        const status = h('p', 'admin-status');
-        status.setAttribute('role', 'alert');
-        const row = h('div', 'admin-actions');
-        const cancel = h('button', 'admin-btn admin-btn-quiet', '取消');
-        cancel.type = 'button';
-        cancel.addEventListener('click', () => { slot.hidden = true; slot.replaceChildren(); });
-        const ok = h('button', 'admin-btn admin-btn-primary', '保存名称');
-        ok.type = 'submit';
-        ok.dataset.adminAction = '';
-        ok.disabled = actionPending;
-        row.append(cancel, ok);
-        form.append(label, row, status);
-        form.addEventListener('submit', (event) => {
-          event.preventDefault();
-          const name = input.value.trim();
-          if (!name || name.length > 32) {
-            setStatus(status, '分组名称须为 1–32 字。', 'error');
-            return;
-          }
-          runMutation({
-            statusEl: groupsStatus,
-            pendingText: `正在将分组重命名为「${name}」…`,
-            run: () => session.renameAdminGroup(group.id, name),
-            successText: `分组「${group.name}」已重命名为「${name}」。`,
-          });
-        });
-        mountConfirm(slot, form);
-      });
-      const deleteBtn = actionButton('删除分组', () => {
-        const summary = summaryById.get(group.id);
-        const extra = summary ? `（现有 ${summary.memberCount ?? '?'} 名成员、${summary.cardCount ?? '?'} 张贺卡）` : '';
-        mountConfirm(slot, buildConfirmBox({
-          title: `确认删除分组「${group.name}」？`,
-          description: `此操作会永久删除该分组及其中的贺卡、邀请记录${extra}，无法撤销。请输入完整分组名称以确认。`,
-          confirmLabel: '确认删除分组',
-          inputLabel: '输入完整分组名称',
-          confirmValue: group.name,
-          onConfirm: (value, showError) => {
-            if (!value.trim()) { showError('请输入完整分组名称。'); return; }
+      selectBtn.classList.add('admin-btn-primary');
+      actions.append(selectBtn);
+
+      const itemChildren = [head, meta, actions];
+      if (!deleted) {
+        const slot = h('div', 'admin-inline-slot');
+        slot.hidden = true;
+        const renameBtn = actionButton('重命名', () => {
+          const form = h('form', 'admin-confirm');
+          form.noValidate = true;
+          form.append(h('p', 'admin-confirm-title', `重命名「${group.name}」`));
+          const label = h('label', 'admin-label', '新分组名称');
+          const input = h('input', 'admin-input');
+          input.type = 'text';
+          input.required = true;
+          input.maxLength = 32;
+          input.value = group.name;
+          label.append(input);
+          const status = h('p', 'admin-status');
+          status.setAttribute('role', 'alert');
+          const row = h('div', 'admin-actions');
+          const cancel = h('button', 'admin-btn admin-btn-quiet', '取消');
+          cancel.type = 'button';
+          cancel.addEventListener('click', () => { slot.hidden = true; slot.replaceChildren(); });
+          const ok = h('button', 'admin-btn admin-btn-primary', '保存名称');
+          ok.type = 'submit';
+          ok.dataset.adminAction = '';
+          ok.disabled = actionPending;
+          row.append(cancel, ok);
+          form.append(label, row, status);
+          form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const name = input.value.trim();
+            if (!name || name.length > 32) {
+              setStatus(status, '分组名称须为 1–32 字。', 'error');
+              return;
+            }
             runMutation({
               statusEl: groupsStatus,
-              pendingText: `正在删除分组「${group.name}」…`,
-              run: () => session.deleteAdminGroup(group.id, value),
-              after: () => { if (selectedGroupId === group.id) selectedGroupId = ''; },
-              successText: `分组「${group.name}」已删除。`,
+              pendingText: `正在将分组重命名为「${name}」…`,
+              run: () => session.renameAdminGroup(group.id, name),
+              successText: `分组「${group.name}」已重命名为「${name}」。`,
             });
-          },
-        }));
-      });
-      deleteBtn.classList.add('admin-btn-danger');
-      renameBtn.classList.add('admin-btn-quiet');
-      selectBtn.classList.add('admin-btn-primary');
-      actions.append(selectBtn, renameBtn, deleteBtn);
-      item.append(head, meta, actions, slot);
+          });
+          mountConfirm(slot, form);
+        });
+        const deleteBtn = actionButton('删除分组', () => {
+          const summary = summaryById.get(group.id);
+          const extra = summary ? `（当前 ${summary.memberCount ?? '?'} 名成员、${summary.cardCount ?? '?'} 张当前贺卡、${summary.archivedCardCount ?? '?'} 张撤卡）` : '';
+          mountConfirm(slot, buildConfirmBox({
+            title: `确认删除分组「${group.name}」？`,
+            description: `删除后该分组立即对成员隐藏并解除成员关系，之后不可重命名或继续投卡${extra}；历史贺卡与操作记录会保留为墓碑供核对。若仍有成员只属于此分组或它是最后一个有效分组，服务端会拒绝删除。请输入完整分组名称以确认。`,
+            confirmLabel: '确认删除分组',
+            inputLabel: '输入完整分组名称',
+            confirmValue: group.name,
+            onConfirm: (value, showError) => {
+              if (!value.trim()) { showError('请输入完整分组名称。'); return; }
+              runMutation({
+                statusEl: groupsStatus,
+                pendingText: `正在删除分组「${group.name}」…`,
+                run: () => session.deleteAdminGroup(group.id, value),
+                successText: `分组「${group.name}」已删除，当前保留选中以便立即查看墓碑历史。`,
+              });
+            },
+          }));
+        });
+        deleteBtn.classList.add('admin-btn-danger');
+        renameBtn.classList.add('admin-btn-quiet');
+        actions.append(renameBtn, deleteBtn);
+        itemChildren.push(slot);
+      }
+      item.append(...itemChildren);
       groupList.append(item);
     });
   }
@@ -497,8 +607,15 @@ export function createAdminPanel({
       membersList.append(h('div', 'admin-empty', selectedGroupId && loading ? '正在加载成员…' : '请选择上方分组以查看成员。'));
       return;
     }
+    const deleted = isSelectedGroupDeleted();
+    if (deleted) {
+      inviteResult.hidden = true;
+      membersDesc.textContent = `「${detail.group.name}」已删除，原成员关系已解除，不再提供成员操作。`;
+      membersList.append(h('div', 'admin-empty', '墓碑分组的成员资格已移除。历史投稿账号请在「贺卡」页签核对，成员移除与删号记录请在「操作记录」页签查看。'));
+      return;
+    }
     const members = Array.isArray(detail.members) ? detail.members : [];
-    membersDesc.textContent = `「${detail.group.name}」共有 ${members.length} 名成员。角色与权限由服务端校验。`;
+    membersDesc.textContent = `「${detail.group.name}」共有 ${members.length} 名成员。贺卡署名由服务端使用登录用户名生成或显示为匿名。`;
     renderInviteResult();
 
     members.forEach((member) => {
@@ -512,6 +629,7 @@ export function createAdminPanel({
       );
       const meta = h('dl', 'admin-meta');
       meta.append(
+        metaField('账号 ID', member.id),
         metaField('默认分组', groupNameOf(member.defaultGroupId)),
         metaField('所属分组数', `${member.membershipCount ?? '—'} 个`),
         metaField('注册时间', member.createdAt ? formatTime(member.createdAt) : '—'),
@@ -528,22 +646,6 @@ export function createAdminPanel({
       const slot = h('div', 'admin-inline-slot');
       slot.hidden = true;
       const groupId = selectedGroupId;
-
-      const roleBtn = actionButton(member.isAdmin ? '撤销管理员' : '授予管理员', () => {
-        mountConfirm(slot, buildConfirmBox({
-          title: member.isAdmin ? `撤销「${member.name}」的管理员权限？` : `授予「${member.name}」管理员权限？`,
-          description: member.isAdmin
-            ? '撤销后对方将失去管理员权限。若对方是最后一位管理员，服务端会拒绝操作。'
-            : '授予后对方将可以管理全站所有分组、成员、贺卡与邀请码，请确认对方可信。',
-          confirmLabel: member.isAdmin ? '确认撤销管理员' : '确认授予管理员',
-          onConfirm: () => runMutation({
-            statusEl: membersStatus,
-            pendingText: `正在更新「${member.name}」的角色…`,
-            run: () => session.updateAdminMemberRole({ userId: member.id, groupId, role: member.isAdmin ? 'member' : 'admin' }),
-            successText: member.isAdmin ? `已撤销「${member.name}」的管理员角色。` : `已授予「${member.name}」管理员角色。`,
-          }),
-        }));
-      });
 
       const inviteBtn = actionButton('轮换本组邀请码', () => {
         mountConfirm(slot, buildConfirmBox({
@@ -616,10 +718,9 @@ export function createAdminPanel({
 
       removeBtn.classList.add('admin-btn-danger');
       deleteBtn.classList.add('admin-btn-danger');
-      roleBtn.classList.add('admin-btn-quiet');
       inviteBtn.classList.add('admin-btn-quiet');
       passwordBtn.classList.add('admin-btn-quiet');
-      actions.append(roleBtn, inviteBtn, passwordBtn, removeBtn, deleteBtn);
+      actions.append(inviteBtn, passwordBtn, removeBtn, deleteBtn);
       item.append(actions, slot);
       membersList.append(item);
     });
@@ -633,56 +734,138 @@ export function createAdminPanel({
       return;
     }
     const cards = Array.isArray(detail.cards) ? detail.cards : [];
-    const memberIds = new Set((Array.isArray(detail.members) ? detail.members : []).map((member) => member.id));
-    cardsDesc.textContent = `「${detail.group.name}」共 ${cards.length} 张贺卡。此处展示完整内容与真实作者账号，仅管理员可见。`;
-    if (!cards.length) {
-      cardsList.append(h('div', 'admin-empty', '这个分组还没有贺卡，雪夜暂静。'));
-      return;
-    }
-    cards.forEach((card) => {
-      const item = h('article', 'admin-item admin-card-item');
+    const currentCards = cards.filter((card) => !isWithdrawnCard(card));
+    const withdrawnCards = cards.filter(isWithdrawnCard);
+    const deleted = isSelectedGroupDeleted();
+    const memberById = new Map((Array.isArray(detail.members) ? detail.members : []).map((member) => [member.id, member]));
+    cardsDesc.textContent = `「${detail.group.name}」当前贺卡 ${currentCards.length} 张，已撤下 ${withdrawnCards.length} 张（历史保留）。署名仅为登录用户名或匿名，投稿账号与撤卡信息仅管理员可见。`;
+
+    const buildCardItem = (card) => {
+      const withdrawn = isWithdrawnCard(card);
+      const item = h('article', `admin-item admin-card-item${withdrawn ? ' is-archived' : ''}`);
       const head = h('div', 'admin-item-head');
       head.append(
         h('h3', 'admin-item-title', card.subject || '（无主题）'),
         h('span', 'admin-badge', card.anonymous ? '匿名贺卡' : '署名贺卡'),
       );
-      const meta = h('dl', 'admin-meta');
-      let authorText;
-      if (card.authorUser?.id && memberIds.has(card.authorUser.id)) {
-        authorText = `${card.authorUser.name}（当前成员）`;
-      } else if (card.authorUser) {
-        authorText = `${card.authorUser.name}（账号已移除或已不在本组）`;
+      if (withdrawn) head.append(h('span', 'admin-badge admin-badge-muted', '已撤下'));
+
+      const author = card.authorUser && typeof card.authorUser === 'object' ? card.authorUser : null;
+      const authorId = author?.id || '';
+      const snapshotName = author?.name || card.authorName || '';
+      const member = authorId ? memberById.get(authorId) : null;
+      let accountStatus;
+      if (member) {
+        accountStatus = snapshotName && snapshotName !== member.name
+          ? `投稿时 ${snapshotName} / 当前 ${member.name}`
+          : '当前本组成员';
+      } else if (deleted) {
+        accountStatus = '分组已删除，成员关系已移除';
       } else {
-        authorText = '账号已移除或作者信息不可用';
+        accountStatus = authorId ? '已移出本组或账号已删除' : '作者账号信息不可用';
       }
+
+      const meta = h('dl', 'admin-meta');
       meta.append(
         metaField('收信人', card.recipient || '—'),
-        metaField('署名', card.anonymous ? '匿名（未公开署名）' : (card.authorName || '未署名')),
-        metaField('作者账号', authorText),
+        metaField('公开署名', card.anonymous ? '匿名（仅对普通成员匿名）' : (card.authorName || snapshotName || '—')),
+        metaField('投稿时账号名', snapshotName || '未知账号'),
+        metaField('账号 ID', authorId ? copyableId(authorId) : '—'),
+      );
+      if (member) meta.append(metaField('当前用户名', member.name));
+      meta.append(
+        metaField('账号状态', accountStatus),
         metaField('投递时间', formatTime(card.createdAt)),
         metaField('信纸', [card.paper?.colorName, card.paper?.patternName].filter(Boolean).join(' · ') || '—'),
       );
+      if (withdrawn) {
+        meta.append(
+          metaField('撤下时间', formatTime(card.deletedAt)),
+          metaField('撤下操作人', card.deletedByAccount ? accountLabel(card.deletedByAccount.name, card.deletedByAccount.id) : '未知'),
+        );
+      }
+      if (card.createdSessionHash) meta.append(metaField('会话指纹', shortHash(card.createdSessionHash)));
+      if (card.createdIp) meta.append(metaField('来源 IP', card.createdIp));
+
       const body = h('p', 'admin-card-body', card.body || '');
-      const actions = h('div', 'admin-actions');
-      const slot = h('div', 'admin-inline-slot');
-      slot.hidden = true;
-      const delBtn = actionButton('撤下贺卡', () => {
-        mountConfirm(slot, buildConfirmBox({
-          title: `确认撤下贺卡「${card.subject || '无主题'}」？`,
-          description: '贺卡将从分组中移除，不可恢复。',
-          confirmLabel: '确认撤卡',
-          onConfirm: () => runMutation({
-            statusEl: cardsStatus,
-            pendingText: '正在撤下贺卡…',
-            run: () => session.deleteAdminCard({ cardId: card.id, groupId: selectedGroupId }),
-            successText: '贺卡已撤下。',
-          }),
-        }));
-      });
-      delBtn.classList.add('admin-btn-danger');
-      actions.append(delBtn);
-      item.append(head, meta, body, actions, slot);
-      cardsList.append(item);
+      item.append(head, meta, body);
+
+      if (!withdrawn && !deleted) {
+        const actions = h('div', 'admin-actions');
+        const slot = h('div', 'admin-inline-slot');
+        slot.hidden = true;
+        const delBtn = actionButton('撤下贺卡', () => {
+          mountConfirm(slot, buildConfirmBox({
+            title: `确认撤下贺卡「${card.subject || '无主题'}」？`,
+            description: '撤下后不再向分组成员展示，但会保留在「已撤下贺卡（历史保留）」中供核对。',
+            confirmLabel: '确认撤卡',
+            onConfirm: () => runMutation({
+              statusEl: cardsStatus,
+              pendingText: '正在撤下贺卡…',
+              run: () => session.deleteAdminCard({ cardId: card.id, groupId: selectedGroupId }),
+              successText: '贺卡已撤下并移入历史保留区。',
+            }),
+          }));
+        });
+        delBtn.classList.add('admin-btn-danger');
+        actions.append(delBtn);
+        item.append(actions, slot);
+      }
+      return item;
+    };
+
+    const buildSection = (title, list, emptyText) => {
+      const section = h('section', 'admin-card-section');
+      const head = h('div', 'admin-section-head');
+      head.append(h('h3', 'admin-section-title', title), h('span', 'admin-badge', `${list.length} 张`));
+      const listEl = h('div', 'admin-card-sublist');
+      if (list.length) list.forEach((card) => listEl.append(buildCardItem(card)));
+      else listEl.append(h('div', 'admin-empty', emptyText));
+      section.append(head, listEl);
+      return section;
+    };
+
+    cardsList.append(
+      buildSection('当前贺卡', currentCards, deleted ? '该分组没有未撤下的贺卡。' : '当前没有展示中的贺卡。'),
+      buildSection('已撤下贺卡（历史保留）', withdrawnCards, '暂无已撤下的贺卡。'),
+    );
+  }
+
+  function renderAudit() {
+    auditList.replaceChildren();
+    if (!detail || detail.group?.id !== selectedGroupId) {
+      auditDesc.textContent = '';
+      auditList.append(h('div', 'admin-empty', selectedGroupId && loading ? '正在加载操作记录…' : '请选择上方分组以查看操作记录。'));
+      return;
+    }
+    const entries = (Array.isArray(detail.audit) ? detail.audit : [])
+      .filter((entry) => entry && typeof entry === 'object')
+      .slice()
+      .sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+    auditDesc.textContent = `「${detail.group.name}」共 ${entries.length} 条操作记录，按时间倒序排列。会话指纹仅显示前 12 位用于核对。`;
+    if (!entries.length) {
+      auditList.append(h('div', 'admin-empty', '本组暂无操作记录。'));
+      return;
+    }
+    entries.forEach((entry) => {
+      const item = h('article', 'admin-item admin-audit-item');
+      const head = h('div', 'admin-item-head');
+      head.append(h('h3', 'admin-item-title', AUDIT_EVENT_LABELS[entry.event] || '其他操作'));
+      if (entry.event) head.append(h('span', 'admin-badge', String(entry.event)));
+      const meta = h('dl', 'admin-meta');
+      meta.append(metaField('操作者', accountLabel(entry.actorName, entry.actorUserId)));
+      if (entry.targetUserId || entry.targetUserName) {
+        meta.append(metaField('目标账号', accountLabel(entry.targetUserName, entry.targetUserId)));
+      }
+      if (entry.cardId) meta.append(metaField('贺卡 ID', String(entry.cardId)));
+      if (entry.fromName != null || entry.toName != null) {
+        meta.append(metaField('名称变更', `${entry.fromName || '—'} → ${entry.toName || '—'}`));
+      }
+      meta.append(metaField('时间', formatTime(entry.at)));
+      if (entry.sessionHash) meta.append(metaField('会话指纹', shortHash(entry.sessionHash)));
+      if (entry.ip) meta.append(metaField('来源 IP', entry.ip));
+      item.append(head, meta);
+      auditList.append(item);
     });
   }
 
@@ -718,13 +901,14 @@ export function createAdminPanel({
     renderMembers();
     renderCards();
     renderInvitations();
+    renderAudit();
   }
 
   function clearDynamicDom() {
-    [groupList, membersList, cardsList, invitesList, inviteResult].forEach((node) => node.replaceChildren());
+    [groupList, membersList, cardsList, invitesList, auditList, inviteResult].forEach((node) => node.replaceChildren());
     inviteResult.hidden = true;
     groupSelect.replaceChildren();
-    [groupSummary, membersDesc, cardsDesc, invitesDesc].forEach((node) => { node.textContent = ''; });
+    [groupSummary, membersDesc, cardsDesc, invitesDesc, auditDesc].forEach((node) => { node.textContent = ''; });
     setStatus(loadStatus);
     clearPanelStatuses();
     createInput.value = '';
@@ -743,8 +927,15 @@ export function createAdminPanel({
     try {
       const rawGroups = typeof session?.listAdminGroups === 'function' ? await session.listAdminGroups() : null;
       if (!isAlive(seq)) return;
-      const list = Array.isArray(rawGroups) ? rawGroups : rawGroups?.groups;
-      groups = Array.isArray(list) ? list.filter((group) => group && typeof group.id === 'string') : [];
+      const activeList = Array.isArray(rawGroups) ? rawGroups : rawGroups?.groups;
+      const deletedList = Array.isArray(rawGroups) ? [] : rawGroups?.deletedGroups;
+      const seenIds = new Set();
+      groups = [...(Array.isArray(activeList) ? activeList : []), ...(Array.isArray(deletedList) ? deletedList : [])]
+        .filter((group) => {
+          if (!group || typeof group.id !== 'string' || seenIds.has(group.id)) return false;
+          seenIds.add(group.id);
+          return true;
+        });
       const fallbackId = groups.some((group) => group.id === current?.group?.id) ? current.group.id : (groups[0]?.id || '');
       const nextId = groups.some((group) => group.id === selectedGroupId) ? selectedGroupId : fallbackId;
       if (nextId !== selectedGroupId) {
@@ -766,7 +957,7 @@ export function createAdminPanel({
       setStatus(loadStatus, `正在加载「${groupNameOf(selectedGroupId)}」的详情…`);
       const rawDetail = typeof session?.readAdminGroup === 'function' ? await session.readAdminGroup(selectedGroupId) : null;
       if (!isAlive(seq)) return;
-      detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : { group: { id: selectedGroupId, name: selectedGroupId }, members: [], cards: [], invitations: [] };
+      detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : { group: { id: selectedGroupId, name: selectedGroupId }, members: [], cards: [], invitations: [], audit: [] };
       loading = false;
       syncBusy();
       setStatus(loadStatus);

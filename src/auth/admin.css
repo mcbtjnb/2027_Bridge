@@ -122,7 +122,7 @@
 .admin-tabs {
   display: grid;
   flex: none;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   border-bottom: 1px solid var(--admin-line);
 }
 .admin-tab {
@@ -236,7 +236,8 @@
 .admin-group-list,
 .admin-member-list,
 .admin-card-list,
-.admin-invite-list { margin-top: 14px; }
+.admin-invite-list,
+.admin-audit-list { margin-top: 14px; }
 .admin-group-list .admin-status { margin-bottom: 0; }
 
 .admin-item {
@@ -267,6 +268,7 @@
 }
 .admin-badge-accent { border-color: rgb(142 183 202 / 45%); color: #b8dce8; }
 .admin-badge-ok { border-color: rgb(166 202 187 / 35%); color: var(--admin-ok); }
+.admin-badge-muted { border-color: rgb(214 170 161 / 32%); color: #d6aaa1; }
 
 .admin-meta {
   display: grid;
@@ -279,6 +281,16 @@
 .admin-meta dt::after { content: "："; }
 .admin-meta dd { min-width: 0; margin: 0; color: #d4e4ea; font-size: 13px; overflow-wrap: anywhere; }
 .admin-invite-meta { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.admin-id-value { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
+.admin-account-id {
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 12px;
+  user-select: all;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.admin-btn-small { min-height: 28px; padding: 2px 8px; font-size: 11px; }
 
 .admin-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
@@ -345,6 +357,12 @@
 }
 .admin-invite-code:focus-visible { outline: 1px solid #b8dce8; outline-offset: 3px; }
 
+.admin-card-section + .admin-card-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--admin-line); }
+.admin-section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }
+.admin-section-title { margin: 0; color: #e4eff3; font-size: 15px; font-weight: 500; }
+.admin-card-sublist { margin-top: 4px; }
+.admin-card-item.is-archived { background: rgb(153 199 215 / 1.5%); border-style: dashed; }
+
 .admin-card-body {
   margin: 0 0 12px;
   padding: 12px 14px;
@@ -381,7 +399,9 @@
   .admin-group-label { width: 100%; flex-wrap: wrap; }
   .admin-group-select { flex: 1; min-width: 160px; max-width: 100%; }
   .admin-groupbar-meta { min-width: 0; width: 100%; }
-  .admin-tab { padding: 0 4px; font-size: 12px; }
+  .admin-tabs { grid-template-columns: repeat(5, minmax(72px, 1fr)); overflow-x: auto; scrollbar-width: thin; }
+  .admin-tab { padding: 0 6px; font-size: 12px; white-space: nowrap; }
+  .admin-tab::after { right: 10px; left: 10px; }
   .admin-body { padding: 14px; }
   .admin-item { padding: 13px; }
   .admin-input, .admin-select { font-size: 16px; }

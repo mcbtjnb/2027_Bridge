@@ -5,14 +5,12 @@ const FIELDS = {
   recipient: { max: 20, label: '给谁？', error: '请填写收信人称呼。', placeholder: '输入收信人称呼' },
   subject: { max: 40, label: '主题', error: '请填写贺卡的主题。', placeholder: '给这张贺卡写一个主题' },
   body: { max: 600, label: '正文', error: '请写下贺卡正文。', placeholder: '把新年的祝福写在这里…' },
-  signature: { max: 20, label: '署名', error: '请填写署名，或选择匿名寄出。', placeholder: '输入贺卡署名' },
 };
 
 const DEFAULTS = {
   recipient: '',
   subject: '',
   body: '',
-  signature: '',
   anonymous: false,
   paperColor: PAPER_COLORS[0].color,
   paperPattern: PAPER_PATTERNS[0].pattern,
@@ -75,7 +73,7 @@ export function createCardComposer({
   const uid = `cc-${++instanceCount}`;
   const id = (name) => `${uid}-${name}`;
   let username = String(initialUsername).trim().slice(0, 20) || '河畔来信者';
-  const state = { ...DEFAULTS, signature: username };
+  const state = { ...DEFAULTS };
 
   let isOpen = false;
   let isDelivering = false;
@@ -99,13 +97,11 @@ export function createCardComposer({
     const inputId = id(key);
     const counterId = id(`${key}-count`);
     const errorId = id(`${key}-error`);
-    const noteId = key === 'signature' ? id('signature-note') : '';
-    const describedBy = `${counterId} ${errorId}${noteId ? ` ${noteId}` : ''}`;
+    const describedBy = `${counterId} ${errorId}`;
     const control = key === 'body'
       ? `<textarea class="cc-input" id="${inputId}" name="${key}" rows="5" maxlength="${cfg.max}" aria-describedby="${describedBy}" aria-invalid="false" placeholder="${cfg.placeholder}" data-field="${key}"></textarea>`
       : `<input class="cc-input" id="${inputId}" name="${key}" type="text" maxlength="${cfg.max}" autocomplete="off" aria-describedby="${describedBy}" aria-invalid="false" placeholder="${cfg.placeholder}" data-field="${key}">`;
-    const note = noteId ? `<p class="cc-field-note" id="${noteId}">建议使用您的用户名</p>` : '';
-    return `<div class="cc-field"${noteId ? ' data-signature-block' : ''}><div class="cc-field-head"><label for="${inputId}">${cfg.label}</label><span class="cc-counter" id="${counterId}"><span aria-hidden="true" data-count="${key}">0/${cfg.max}</span><span class="cc-sr-only" data-count-sr="${key}">当前 0 字，最多 ${cfg.max} 字</span></span></div>${control}${note}<p class="cc-error" id="${errorId}" data-error="${key}" hidden></p></div>`;
+    return `<div class="cc-field"><div class="cc-field-head"><label for="${inputId}">${cfg.label}</label><span class="cc-counter" id="${counterId}"><span aria-hidden="true" data-count="${key}">0/${cfg.max}</span><span class="cc-sr-only" data-count-sr="${key}">当前 0 字，最多 ${cfg.max} 字</span></span></div>${control}<p class="cc-error" id="${errorId}" data-error="${key}" hidden></p></div>`;
   };
 
   const trigger = document.createElement('button');
@@ -137,7 +133,6 @@ export function createCardComposer({
           ${fieldMarkup('recipient')}
           ${fieldMarkup('subject')}
           ${fieldMarkup('body')}
-          ${fieldMarkup('signature')}
           <div class="cc-anonymous-block">
             <label class="cc-anon-label" for="${id('anonymous')}">
               <input class="cc-anon-input" type="checkbox" id="${id('anonymous')}" data-anonymous>
@@ -210,7 +205,6 @@ export function createCardComposer({
     recipient: $(`#${id('recipient')}`),
     subject: $(`#${id('subject')}`),
     body: $(`#${id('body')}`),
-    signature: $(`#${id('signature')}`),
   };
   const counters = {};
   const countSr = {};
@@ -245,15 +239,9 @@ export function createCardComposer({
       countSr[key].textContent = `当前 ${length} 字，最多 ${FIELDS[key].max} 字`;
     }
 
-    const signatureBlock = $('[data-signature-block]');
-    signatureBlock.hidden = state.anonymous;
-    inputs.signature.disabled = state.anonymous;
-    inputs.signature.required = !state.anonymous;
-    if (state.anonymous) setFieldError('signature', '');
-
     const paperColor = paperColorOption();
     const paperPattern = patternOption();
-    const sender = state.anonymous ? '匿名' : state.signature.trim() || '署名待填写';
+    const sender = state.anonymous ? '匿名' : username;
     const recipientEmpty = !state.recipient.trim();
     const subjectEmpty = !state.subject.trim();
     const bodyEmpty = !state.body.trim();
@@ -265,8 +253,10 @@ export function createCardComposer({
     previewSubject.classList.toggle('is-placeholder', subjectEmpty);
     previewBody.classList.toggle('is-placeholder', bodyEmpty);
     previewSender.textContent = sender;
-    previewSender.classList.toggle('is-placeholder', !state.anonymous && !state.signature.trim());
-    anonNote.textContent = state.anonymous ? '不显示署名' : `当前署名：${sender}`;
+    previewSender.classList.toggle('is-placeholder', false);
+    anonNote.textContent = state.anonymous
+      ? '普通成员看到“匿名”；管理员仍可核对投稿账号'
+      : `本卡署名使用登录用户名：${username}`;
     paperCombo.textContent = `${paperColor.colorName} · ${paperPattern.patternName}`;
 
     applyPaperSurface(previewPaper, paperColor.color, paperPattern.pattern);
@@ -406,10 +396,6 @@ export function createCardComposer({
     syncStateFromInputs();
     const invalidKeys = [];
     for (const key of Object.keys(FIELDS)) {
-      if (key === 'signature' && state.anonymous) {
-        setFieldError(key, '');
-        continue;
-      }
       const empty = !state[key].trim();
       const malformed = !isWellFormed(state[key]);
       setFieldError(key, malformed ? '文本包含无效字符，请修正后重试。' : empty ? FIELDS[key].error : '');
@@ -453,7 +439,6 @@ export function createCardComposer({
       subject: state.subject.trim(),
       body: state.body.trim(),
       anonymous: Boolean(state.anonymous),
-      authorName: state.anonymous ? '' : state.signature.trim(),
       paper: {
         color: paperColor.color,
         colorName: paperColor.colorName,
@@ -477,7 +462,6 @@ export function createCardComposer({
     if (!isOpen || destroyed || isDelivering || step !== 'confirm') return;
     syncStateFromInputs();
     for (const key of Object.keys(FIELDS)) {
-      if (key === 'signature' && state.anonymous) continue;
       if (!state[key].trim() || !isWellFormed(state[key])) {
         backToEdit();
         validateFields();
@@ -504,7 +488,7 @@ export function createCardComposer({
       if (delivered === false) throw new Error('贺卡尚未投入信箱。');
 
       isDelivering = false;
-      Object.assign(state, DEFAULTS, { signature: username });
+      Object.assign(state, DEFAULTS);
       clearAllFieldErrors();
       clearDeliveryError();
       syncControlsFromState();
@@ -673,7 +657,7 @@ export function createCardComposer({
     deliveryToken += 1;
     isDelivering = false;
     cancelViewportRaf();
-    Object.assign(state, DEFAULTS, { signature: username });
+    Object.assign(state, DEFAULTS);
     clearAllFieldErrors();
     clearDeliveryError();
     syncControlsFromState();
@@ -715,10 +699,7 @@ export function createCardComposer({
     close,
     reset,
     setUsername(name) {
-      const nextUsername = String(name).trim().slice(0, 20) || '河畔来信者';
-      const updateSignature = !state.signature.trim() || state.signature === username;
-      username = nextUsername;
-      if (updateSignature) state.signature = nextUsername;
+      username = String(name).trim().slice(0, 20) || '河畔来信者';
       syncControlsFromState();
     },
     destroy,

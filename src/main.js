@@ -176,6 +176,7 @@ function init() {
   let authenticated = false;
   let pendingSync = null;
   let sessionSequence = 0;
+  let activeGroupId = '';
   let authUI;
   let cardSession;
   let adminPanel;
@@ -204,7 +205,8 @@ function init() {
       if (!current) throw new Error('请先进入分组');
       const boundary = sessionSequence;
       const userId = current.user.id;
-      const active = () => boundary === sessionSequence && cardSession?.current?.user.id === userId;
+      const groupId = current.group.id;
+      const active = () => boundary === sessionSequence && cardSession?.current?.user.id === userId && cardSession?.current?.group.id === groupId;
       const draft = { ...card };
       const signature = JSON.stringify(draft);
       hovered = null;
@@ -250,8 +252,12 @@ function init() {
   });
 
   function enterSession(current) {
-    sessionSequence += 1;
-    cardComposer.reset();
+    if (activeGroupId !== current.group.id) {
+      sessionSequence += 1;
+      pendingSync = null;
+      activeGroupId = current.group.id;
+      cardComposer.reset();
+    }
     cardComposer.setUsername(current.user.name);
     authenticated = true;
     adminPanel?.setSession(current);
@@ -261,6 +267,7 @@ function init() {
 
   function leaveSession() {
     sessionSequence += 1;
+    activeGroupId = '';
     authenticated = false;
     adminPanel?.setSession(null);
     if (!previewUnlocked && Date.now() < NEW_YEAR_AT) kiosk.lock();
@@ -294,9 +301,8 @@ function init() {
     root: app,
     session: cardSession,
     onSession: (current) => {
+      enterSession(current);
       authUI?.setSession(current);
-      cardComposer.setUsername(current.user.name);
-      needsRender = true;
     },
     onOpen: () => showHint('正在管理邮局', false),
     onClose: () => { needsRender = true; showHint(); },
@@ -318,20 +324,32 @@ function init() {
       cardComposer.setUsername(current.user.name);
       return current;
     },
-    onUpdatePassword: (details) => cardSession.updatePassword(details),
+    onUpdatePassword: async (details) => {
+      const next = await cardSession.updatePassword(details);
+      enterSession(next);
+      return next;
+    },
     onSwitchGroup: async (groupId) => {
       const next = await cardSession.switchGroup(groupId);
-      adminPanel?.setSession(next);
+      enterSession(next);
       return next;
     },
     onJoinGroup: async (inviteCode) => {
       const next = await cardSession.joinGroup(inviteCode);
-      adminPanel?.setSession(next);
+      enterSession(next);
       return next;
     },
     onSetupTotp: (currentPassword) => cardSession.setupTotp(currentPassword),
-    onEnableTotp: (code) => cardSession.enableTotp(code),
-    onDisableTotp: (details) => cardSession.disableTotp(details),
+    onEnableTotp: async (code) => {
+      const result = await cardSession.enableTotp(code);
+      enterSession(result.session);
+      return result;
+    },
+    onDisableTotp: async (details) => {
+      const next = await cardSession.disableTotp(details);
+      enterSession(next);
+      return next;
+    },
     onRotateInvite: (currentPassword) => cardSession.rotateInvite(currentPassword),
     onLogout: () => {
       cardSession.logout();

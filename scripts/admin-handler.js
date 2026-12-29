@@ -75,6 +75,7 @@ async function cleanupTest(store) {
     draft.cards = draft.cards.filter((card) => !groupIds.has(card.groupId));
     draft.invitations = draft.invitations.filter((record) => !groupIds.has(record.groupId));
     draft.idempotency = draft.idempotency.filter((record) => !groupIds.has(record.groupId));
+    draft.auditLog = (draft.auditLog || []).filter((record) => !groupIds.has(record.groupId));
     return result;
   });
 }

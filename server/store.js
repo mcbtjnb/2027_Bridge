@@ -136,7 +136,7 @@ function isValidIsoDate(value) {
 }
 
 function emptyState() {
-  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [] };
+  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [] };
 }
 
 function pruneDraftSessions(draft) {
@@ -156,9 +156,25 @@ function sortCards(cards) {
 function checkCollections(data) {
   if (!isObject(data) || !['groups', 'users', 'sessions', 'cards'].every((key) => Array.isArray(data[key])) ||
       (data.version >= 3 && !Array.isArray(data.invitations)) ||
-      (data.version >= 4 && !Array.isArray(data.idempotency))) {
+      (data.version >= 4 && !Array.isArray(data.idempotency)) ||
+      (hasOwn(data, 'auditLog') && !Array.isArray(data.auditLog))) {
     throw new Error('数据文件缺少版本所需的集合格式');
   }
+}
+
+function checkAccountSnapshot(value, label) {
+  if (!isObject(value) || Object.keys(value).length !== 2 || typeof value.id !== 'string' || !value.id ||
+      !isValidDisplayName(value.name)) {
+    throw new Error(`${label}账号快照无效`);
+  }
+}
+
+function checkDeletion(record, label) {
+  if (hasOwn(record, 'deletedAt') !== hasOwn(record, 'deletedByAccount')) {
+    throw new Error(`${label}撤除记录缺少时间或操作者`);
+  }
+  if (hasOwn(record, 'deletedAt') && !isValidIsoDate(record.deletedAt)) throw new Error(`${label}撤除时间无效`);
+  if (hasOwn(record, 'deletedByAccount')) checkAccountSnapshot(record.deletedByAccount, `${label}撤除操作者`);
 }
 
 function checkGroups(groups, legacy) {
@@ -172,6 +188,7 @@ function checkGroups(groups, legacy) {
         !isValidTimestamp(group.createdAt)) {
       throw new Error('存在格式错误或时间戳无效的分组记录');
     }
+    checkDeletion(group, '分组');
     if (legacy) {
       if (typeof group.salt !== 'string' || !/^[0-9a-f]{32}$/.test(group.salt) ||
           typeof group.keyHash !== 'string' || !/^[0-9a-f]{128}$/.test(group.keyHash)) {
@@ -276,7 +293,7 @@ function checkSessions(sessions, usersById) {
   }
 }
 
-const CARD_KEYS = new Set(['id', 'groupId', 'createdAt', 'recipient', 'subject', 'body', 'anonymous', 'authorName', 'authorAccount', 'paper', 'userId', 'clientId']);
+const CARD_KEYS = new Set(['id', 'groupId', 'createdAt', 'recipient', 'subject', 'body', 'anonymous', 'authorName', 'authorAccount', 'paper', 'userId', 'clientId', 'deletedAt', 'deletedByAccount', 'createdSessionHash', 'createdIp']);
 const PAPER_KEYS = ['color', 'colorName', 'pattern', 'patternName'];
 
 function checkCard(card, groupIds, usersById) {
@@ -292,9 +309,12 @@ function checkCard(card, groupIds, usersById) {
       throw new Error('存在字段越界的贺卡记录');
     }
   }
-  if (hasOwn(card, 'authorAccount') && (!isObject(card.authorAccount) || typeof card.authorAccount.id !== 'string' ||
-      !card.authorAccount.id || !isValidDisplayName(card.authorAccount.name))) {
-    throw new Error('贺卡作者账号快照无效');
+  if (hasOwn(card, 'authorAccount')) checkAccountSnapshot(card.authorAccount, '贺卡作者');
+  checkDeletion(card, '贺卡');
+  if (hasOwn(card, 'createdSessionHash') && (typeof card.createdSessionHash !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(card.createdSessionHash))) throw new Error('贺卡创建会话摘要无效');
+  if (hasOwn(card, 'createdIp') && (typeof card.createdIp !== 'string' || !card.createdIp || card.createdIp.length > 128)) {
+    throw new Error('贺卡创建 IP 无效');
   }
   if (!isObject(card.paper) || Object.keys(card.paper).length !== PAPER_KEYS.length ||
       Object.keys(card.paper).some((key) => !PAPER_KEYS.includes(key)) ||
@@ -331,7 +351,7 @@ function checkCards(cards, groupIds, usersById) {
   return cardsByKey;
 }
 
-function checkInvitations(invitations, groupIds, usersById) {
+function checkInvitations(invitations, groupIds, usersById, deletedGroupIds = new Set()) {
   const ids = new Set();
   const codeHashes = new Set();
   for (const item of invitations) {
@@ -344,9 +364,11 @@ function checkInvitations(invitations, groupIds, usersById) {
         !isValidTimestamp(item.usedAt) || ids.has(item.id) || codeHashes.has(item.codeHash)) {
       throw new Error('存在格式错误、时间戳无效或重复的邀请记录');
     }
-    for (const [id, groupId] of [[item.inviterId, item.groupId], [item.inviteeId, item.groupId]]) {
-      const user = usersById.get(id);
-      if (user && !belongsToGroup(user, groupId)) throw new Error('邀请记录中的成员分组不一致');
+    if (!deletedGroupIds.has(item.groupId)) {
+      for (const [id, groupId] of [[item.inviterId, item.groupId], [item.inviteeId, item.groupId]]) {
+        const user = usersById.get(id);
+        if (user && !belongsToGroup(user, groupId)) throw new Error('邀请记录中的成员分组不一致');
+      }
     }
     ids.add(item.id);
     codeHashes.add(item.codeHash);
@@ -375,6 +397,55 @@ function checkIdempotency(records, groupIds, usersById, cardsByKey) {
     keys.add(key);
     const currentCard = cardsByKey.get(key);
     if (currentCard && !isDeepStrictEqual(currentCard, record.card)) throw new Error('幂等记录与现有贺卡不一致');
+  }
+}
+
+const AUDIT_EVENTS = new Set([
+  'card_create', 'card_delete', 'group_create', 'group_rename', 'group_delete',
+  'user_rename', 'user_delete', 'member_remove', 'password_reset', 'invite_rotate',
+]);
+const AUDIT_KEYS = new Set([
+  'id', 'event', 'at', 'actorUserId', 'actorName', 'groupId', 'groupName',
+  'targetUserId', 'targetUserName', 'cardId', 'sessionHash', 'ip', 'fromName', 'toName',
+]);
+
+function checkAuditLog(records) {
+  const ids = new Set();
+  for (const record of records) {
+    if (!isObject(record) || Object.keys(record).some((key) => !AUDIT_KEYS.has(key)) ||
+        typeof record.id !== 'string' || !record.id || record.id.length > 64 || ids.has(record.id) ||
+        !AUDIT_EVENTS.has(record.event) || !isValidIsoDate(record.at) ||
+        typeof record.actorUserId !== 'string' || !record.actorUserId || record.actorUserId.length > 128 ||
+        !isValidDisplayName(record.actorName) ||
+        hasOwn(record, 'groupId') !== hasOwn(record, 'groupName') ||
+        hasOwn(record, 'targetUserId') !== hasOwn(record, 'targetUserName')) {
+      throw new Error('审计记录格式错误或重复');
+    }
+    if (hasOwn(record, 'groupId') && (typeof record.groupId !== 'string' || !record.groupId ||
+        record.groupId.length > 64 || !isValidGroupName(record.groupName))) {
+      throw new Error('审计记录分组快照无效');
+    }
+    if (hasOwn(record, 'targetUserId') && (typeof record.targetUserId !== 'string' || !record.targetUserId ||
+        record.targetUserId.length > 128 || !isValidDisplayName(record.targetUserName))) {
+      throw new Error('审计记录目标账号快照无效');
+    }
+    if (hasOwn(record, 'cardId') && (typeof record.cardId !== 'string' || !record.cardId || record.cardId.length > 128)) {
+      throw new Error('审计记录贺卡 ID 无效');
+    }
+    if (['card_create', 'card_delete'].includes(record.event) && (!hasOwn(record, 'cardId') || !hasOwn(record, 'groupId'))) {
+      throw new Error('贺卡审计记录缺少分组或贺卡 ID');
+    }
+    if (hasOwn(record, 'sessionHash') && (typeof record.sessionHash !== 'string' || !/^[0-9a-f]{64}$/.test(record.sessionHash))) {
+      throw new Error('审计记录会话摘要无效');
+    }
+    if (hasOwn(record, 'ip') && (typeof record.ip !== 'string' || !record.ip || record.ip.length > 128)) {
+      throw new Error('审计记录 IP 无效');
+    }
+    for (const key of ['fromName', 'toName']) {
+      if (hasOwn(record, key) && (typeof record[key] !== 'string' || !record[key].trim() ||
+          record[key].length > 64 || hasUnsafeDisplayCharacter(record[key]))) throw new Error('审计记录名称快照无效');
+    }
+    ids.add(record.id);
   }
 }
 
@@ -416,11 +487,13 @@ function validateV4(data) {
   const usersById = checkUsers(data.users, groupIds, 4);
   checkSessions(data.sessions, usersById);
   const cardsByKey = checkCards(data.cards, groupIds, usersById);
-  const usedCodes = checkInvitations(data.invitations, groupIds, usersById);
+  const deletedGroupIds = new Set(data.groups.filter((group) => group.deletedAt).map((group) => group.id));
+  const usedCodes = checkInvitations(data.invitations, groupIds, usersById, deletedGroupIds);
   if (data.users.some((user) => usedCodes.has(sha256(user.inviteCode)))) {
     throw new Error('有效邀请码与历史邀请码重复');
   }
   checkIdempotency(data.idempotency, groupIds, usersById, cardsByKey);
+  if (data.auditLog) checkAuditLog(data.auditLog);
 }
 
 function checkMigrationNameConflicts(data) {
@@ -444,7 +517,7 @@ function checkMigrationNameConflicts(data) {
 
 function migrateV3Data(data) {
   validateV3(data);
-  const migrated = { ...structuredClone(data), version: 4, idempotency: [] };
+  const migrated = { ...structuredClone(data), version: 4, idempotency: [], auditLog: [] };
   const now = Date.now();
   for (const user of migrated.users) {
     user.kdf = { ...(user.kdf || LEGACY_KDF) };
@@ -513,6 +586,7 @@ function migrateData(data) {
   if (data.version === 3) return migrateV3Data(data);
   validateV4(data);
   const loaded = structuredClone(data);
+  if (!loaded.auditLog) loaded.auditLog = [];
   pruneDraftSessions(loaded);
   pruneIdempotency(loaded);
   sortCards(loaded.cards);
@@ -542,6 +616,7 @@ function processAlive(pid) {
 }
 
 function completeRuntimeState(draft, previous) {
+  if (!draft.auditLog) draft.auditLog = [];
   const previousUsers = new Map(previous.users.map((user) => [user.id, user]));
   const now = Date.now();
   for (const user of draft.users) {
@@ -1016,11 +1091,11 @@ export class MySqlStore extends Store {
   async importState(state) {
     validateV4(state);
     return this.mutate((draft) => {
-      if (['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency'].some((key) => draft[key].length)) {
+      if (['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency', 'auditLog'].some((key) => draft[key].length)) {
         throw storeError('目标 MySQL 数据库不是空库，已拒绝覆盖', 409, 'STORE_NOT_EMPTY');
       }
-      for (const key of ['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency']) {
-        draft[key] = structuredClone(state[key]);
+      for (const key of ['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency', 'auditLog']) {
+        draft[key] = structuredClone(state[key] || []);
       }
       return {
         groups: draft.groups.length,
@@ -1029,6 +1104,7 @@ export class MySqlStore extends Store {
         cards: draft.cards.length,
         invitations: draft.invitations.length,
         idempotency: draft.idempotency.length,
+        auditLog: draft.auditLog.length,
       };
     });
   }

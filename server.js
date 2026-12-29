@@ -29,6 +29,10 @@ const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_CARDS = 200;
+const CARD_RATE_WINDOW_MS = 60 * 1000;
+const USER_CARD_RATE_LIMIT = 5;
+const GROUP_CARD_RATE_LIMIT = 30;
+const API_FAILURE_RATE_LIMIT = 30;
 const MAX_USERS = 1000;
 const MAX_INVITATIONS = 5000;
 const MAX_SESSIONS_PER_USER = 5;
@@ -98,7 +102,7 @@ class RateLimiter {
   bucket(key) {
     let bucket = this.buckets.get(key);
     if (!bucket) {
-      bucket = { hits: [], failures: 0, blockedUntil: 0, touchedAt: Date.now() };
+      bucket = { hits: [], failureHits: [], failures: 0, blockedUntil: 0, touchedAt: Date.now() };
       this.buckets.set(key, bucket);
     }
     bucket.touchedAt = Date.now();
@@ -128,6 +132,21 @@ class RateLimiter {
     }
     hits.push(now);
     bucket.hits = hits;
+  }
+
+  checkFailures(key, limit, windowMs) {
+    this.prune();
+    const bucket = this.bucket(key);
+    const now = Date.now();
+    bucket.failureHits = bucket.failureHits.filter((time) => time > now - windowMs);
+    if (bucket.failureHits.length >= limit) throw rateLimited(bucket.failureHits[0] + windowMs - now);
+  }
+
+  recordFailure(key, windowMs) {
+    const bucket = this.bucket(key);
+    const now = Date.now();
+    bucket.failureHits = bucket.failureHits.filter((time) => time > now - windowMs);
+    bucket.failureHits.push(now);
   }
 
   failure(key) {
@@ -281,13 +300,12 @@ function validateCardDraft(value) {
     fields[key] = text;
   }
   if (typeof value.anonymous !== 'boolean') throw badInput('匿名选项必须是布尔值');
-  const authorName = value.anonymous ? '' : typeof value.authorName === 'string' ? value.authorName.trim() : '';
-  if (!value.anonymous && (authorName.length < 1 || authorName.length > 20)) throw badInput('署名长度须为 1–20 字');
+  const expectedGroupId = validateId(value.expectedGroupId, 'expectedGroupId');
   const clientId = extractClientId(value);
   return {
     ...fields,
     anonymous: value.anonymous,
-    ...(value.anonymous ? {} : { authorName }),
+    expectedGroupId,
     paper: validatePaper(value.paper),
     ...(clientId !== undefined ? { clientId } : {}),
   };
@@ -310,17 +328,10 @@ function publicCard(card, state, includeAuthorUser = false) {
 }
 
 function groupCards(state, groupId) {
-  return state.cards.filter((card) => card.groupId === groupId).map((card) => publicCard(card, state));
-}
-
-function capGroupCards(cards, groupId) {
-  const latestIds = new Set(cards
-    .filter((card) => card.groupId === groupId)
-    .map((card, index) => ({ card, index }))
-    .sort((a, b) => Date.parse(b.card.createdAt) - Date.parse(a.card.createdAt) || a.index - b.index)
+  return state.cards.filter((card) => card.groupId === groupId && !card.deletedAt)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
     .slice(0, MAX_CARDS)
-    .map(({ card }) => card.id));
-  return cards.filter((card) => card.groupId !== groupId || latestIds.has(card.id));
+    .map((card) => publicCard(card, state));
 }
 
 function parseBearer(req) {
@@ -342,8 +353,13 @@ function hasGroupAccess(user, groupId) {
   return membershipIds(user).includes(groupId);
 }
 
+function activeGroup(state, groupId) {
+  const group = state.groups.find((item) => item.id === groupId);
+  return group && !group.deletedAt ? group : null;
+}
+
 function availableGroups(state, user) {
-  return membershipIds(user).map((id) => state.groups.find((group) => group.id === id))
+  return membershipIds(user).map((id) => activeGroup(state, id))
     .filter(Boolean).map((group) => ({ id: group.id, name: group.name }));
 }
 
@@ -355,7 +371,7 @@ function currentIdentity(state, tokenHash) {
   const session = state.sessions.find((item) => item.tokenHash === tokenHash);
   if (!session || session.mfaPending || session.expiresAt <= Date.now()) return null;
   const user = state.users.find((item) => item.id === session.userId);
-  const group = state.groups.find((item) => item.id === session.groupId);
+  const group = activeGroup(state, session.groupId);
   if (!user || !group || !hasGroupAccess(user, group.id)) return null;
   return { session, user, group };
 }
@@ -563,8 +579,10 @@ function ensureGroupInvite(user, users, invitations, groupId, now = Date.now()) 
 function activeInviteUser(state, code) {
   const now = Date.now();
   for (const user of state.users) {
-    if (user.inviteCode === code && inviteExpiresAt(user) > now) return { user, groupId: user.groupId };
-    const invite = (user.groupInvites || []).find((item) => item.code === code && item.expiresAt > now);
+    if (activeGroup(state, user.groupId) && user.inviteCode === code && inviteExpiresAt(user) > now) {
+      return { user, groupId: user.groupId };
+    }
+    const invite = (user.groupInvites || []).find((item) => item.code === code && item.expiresAt > now && activeGroup(state, item.groupId));
     if (invite) return { user, groupId: invite.groupId };
   }
   return null;
@@ -611,13 +629,48 @@ function adminGroupSummary(state, group) {
     name: group.name,
     createdAt: group.createdAt,
     memberCount: state.users.filter((user) => hasGroupAccess(user, group.id)).length,
-    cardCount: state.cards.filter((card) => card.groupId === group.id).length,
+    cardCount: state.cards.filter((card) => card.groupId === group.id && !card.deletedAt).length,
+    archivedCardCount: state.cards.filter((card) => card.groupId === group.id && card.deletedAt).length,
+    ...(group.deletedAt ? {
+      deletedAt: group.deletedAt,
+      deletedByAccount: { ...group.deletedByAccount },
+    } : {}),
+  };
+}
+
+function appendAudit(draft, event, actor, { group, target, cardId, sessionHash, ip, fromName, toName } = {}) {
+  const record = {
+    id: randomUUID(),
+    event,
+    at: new Date().toISOString(),
+    actorUserId: actor.id,
+    actorName: actor.name,
+    ...(group ? { groupId: group.id, groupName: group.name } : {}),
+    ...(target ? { targetUserId: target.id, targetUserName: target.name } : {}),
+    ...(cardId ? { cardId } : {}),
+    ...(sessionHash ? { sessionHash } : {}),
+    ...(ip ? { ip } : {}),
+    ...(fromName ? { fromName } : {}),
+    ...(toName ? { toName } : {}),
+  };
+  draft.auditLog.push(record);
+  return record;
+}
+
+function adminCard(card, state) {
+  const result = publicCard(card, state, true);
+  return {
+    ...result,
+    authorUser: result.authorUser || null,
+    ...(card.deletedAt ? { deletedAt: card.deletedAt, deletedByAccount: { ...card.deletedByAccount } } : {}),
+    ...(card.createdSessionHash ? { createdSessionHash: card.createdSessionHash } : {}),
+    ...(card.createdIp ? { createdIp: card.createdIp } : {}),
   };
 }
 
 function sessionPayload(state, userId, groupId) {
   const user = state.users.find((item) => item.id === userId);
-  const group = state.groups.find((item) => item.id === groupId);
+  const group = activeGroup(state, groupId);
   const invite = inviteDetails(user, groupId);
   return {
     user: { id: user.id, name: user.name },
@@ -652,7 +705,7 @@ function capSessions(draft, preferredTokenHash) {
 }
 
 function createSession(draft, user, groupId = user.groupId) {
-  if (!hasGroupAccess(user, groupId) || !draft.groups.some((group) => group.id === groupId)) {
+  if (!hasGroupAccess(user, groupId) || !activeGroup(draft, groupId)) {
     throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
   }
   const token = randomBytes(32).toString('base64url');
@@ -670,7 +723,7 @@ function createSession(draft, user, groupId = user.groupId) {
 }
 
 function createMfaChallenge(draft, user, groupId = user.groupId) {
-  if (!hasGroupAccess(user, groupId) || !draft.groups.some((group) => group.id === groupId)) {
+  if (!hasGroupAccess(user, groupId) || !activeGroup(draft, groupId)) {
     throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
   }
   const token = randomBytes(32).toString('base64url');
@@ -844,6 +897,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
 
   const authLimiter = new RateLimiter();
   const writeLimiter = new RateLimiter();
+  const apiFailureLimiter = new RateLimiter();
   const staticLimiter = new RateLimiter();
   const sseGroups = new Map();
   const sseClients = new Set();
@@ -1064,6 +1118,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
       if (isApi && pathname !== rawPath) throw new HttpError(404, 'NOT_FOUND', '接口不存在');
 
       if (isApi) {
+        req.apiFailureKey = ipKey(req, 'api_failure');
+        apiFailureLimiter.checkFailures(req.apiFailureKey, API_FAILURE_RATE_LIMIT, 60_000);
         applyCorsHeaders(req, res);
         checkRequestOrigin(req);
         if (req.method === 'OPTIONS') {
@@ -1079,6 +1135,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
         await store.refresh?.();
         let adminAuth = null;
         if (pathname === '/api/admin' || pathname.startsWith('/api/admin/')) {
+          consumeIp(req, 'admin', 60);
           adminAuth = await authenticate(req, store);
           requireAdmin(adminAuth.user);
         }
@@ -1118,7 +1175,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (draft.users.some((user) => user.normalizedName === normalizedName)) {
                 throw new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
               }
-              const group = draft.groups.find((item) => item.id === invite.groupId);
+              const group = activeGroup(draft, invite.groupId);
               if (!group) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效或已被使用');
               const now = Date.now();
               const user = {
@@ -1277,13 +1334,15 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               return;
             }
             await mutate(context, (draft) => {
-              const { user } = assertDraftAuth(draft, auth);
+              const { user, group } = assertDraftAuth(draft, auth);
               if (draft.users.some((item) => item.id !== user.id && item.normalizedName === normalizedName)) {
                 throw new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
               }
               if (user.name === displayName && user.normalizedName === normalizedName) return null;
+              const fromName = user.name;
               user.name = displayName;
               user.normalizedName = normalizedName;
+              appendAudit(draft, 'user_rename', user, { group, fromName, toName: displayName });
               return null;
             });
             securityLog('profile_update', 'success', req);
@@ -1315,9 +1374,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (credentials.kdf) user.kdf = credentials.kdf;
               delete user.totpPending;
               const now = Date.now();
-              rotateInvite(user, draft.users, draft.invitations, now);
+              rotateInvite(user, draft.users, draft.invitations, now, auth.group.id);
               draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
-              return createSession(draft, user);
+              return createSession(draft, user, auth.group.id);
             });
             for (const client of [...sseClients]) {
               if (client.userId === auth.user.id) closeSse(client);
@@ -1341,8 +1400,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               throw new HttpError(403, 'INCORRECT_PASSWORD', '原密码错误');
             }
             await mutate(context, (draft) => {
-              const { user } = assertDraftAuth(draft, auth);
-              rotateInvite(user, draft.users, draft.invitations, Date.now(), auth.group.id);
+              const { user, group } = assertDraftAuth(draft, auth);
+              rotateInvite(user, draft.users, draft.invitations, Date.now(), group.id);
+              appendAudit(draft, 'invite_rotate', user, { group, target: user });
               return null;
             });
             clearAuthFailures(req);
@@ -1358,7 +1418,12 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             }
             const auth = adminAuth;
             if (req.method === 'GET') {
-              sendJson(res, 200, { groups: store.state.groups.map((group) => adminGroupSummary(store.state, group)) });
+              sendJson(res, 200, {
+                groups: store.state.groups.filter((group) => !group.deletedAt)
+                  .map((group) => adminGroupSummary(store.state, group)),
+                deletedGroups: store.state.groups.filter((group) => group.deletedAt)
+                  .map((group) => adminGroupSummary(store.state, group)),
+              });
               return;
             }
             consumeWrite(req, auth.tokenHash, `admin_groups_${req.method.toLowerCase()}`, 10);
@@ -1376,6 +1441,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 const now = Date.now();
                 const group = { id: randomUUID(), name, normalizedName, createdAt: now };
                 draft.groups.push(group);
+                appendAudit(draft, 'group_create', user, { group });
                 user.memberships = [...new Set([...membershipIds(user), group.id])];
                 ensureGroupInvite(user, draft.users, draft.invitations, group.id, now);
                 session.groupId = group.id;
@@ -1394,13 +1460,15 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const result = await mutate(context, (draft) => {
                 const { user } = assertDraftAuth(draft, auth);
                 requireAdmin(user);
-                const group = draft.groups.find((item) => item.id === groupId);
+                const group = activeGroup(draft, groupId);
                 if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
                 if (draft.groups.some((item) => item.id !== groupId && item.normalizedName === normalizedName)) {
                   throw new HttpError(409, 'GROUP_NAME_TAKEN', '分组名称已存在');
                 }
+                const fromName = group.name;
                 group.name = name;
                 group.normalizedName = normalizedName;
+                appendAudit(draft, 'group_rename', user, { group, fromName, toName: name });
                 return { id: group.id, name: group.name, createdAt: group.createdAt };
               });
               securityLog('admin_group_patch', 'success', req);
@@ -1413,12 +1481,12 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             await mutate(context, (draft) => {
               const { user, session } = assertDraftAuth(draft, auth);
               requireAdmin(user);
-              const group = draft.groups.find((item) => item.id === groupId);
+              const group = activeGroup(draft, groupId);
               if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
               if (group.name !== input.confirmName) {
                 throw new HttpError(409, 'GROUP_CONFIRMATION_MISMATCH', '确认名称与分组名称不一致');
               }
-              if (draft.groups.length <= 1) {
+              if (draft.groups.filter((item) => !item.deletedAt).length <= 1) {
                 throw new HttpError(409, 'LAST_GROUP_REQUIRED', '不能删除最后一个分组');
               }
               if (draft.users.some((item) => hasGroupAccess(item, groupId) && membershipIds(item).length === 1)) {
@@ -1427,6 +1495,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const now = Date.now();
               for (const member of draft.users) {
                 if (hasGroupAccess(member, groupId)) {
+                  detachUserCards(draft, member, groupId);
                   member.memberships = membershipIds(member).filter((id) => id !== groupId);
                   if (member.groupId === groupId) {
                     migrateDefaultGroup(member, member.memberships[0], draft.users, draft.invitations, now);
@@ -1434,10 +1503,10 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 }
                 member.groupInvites = (member.groupInvites || []).filter((invite) => invite.groupId !== groupId);
               }
-              draft.groups = draft.groups.filter((item) => item.id !== groupId);
-              draft.cards = draft.cards.filter((card) => card.groupId !== groupId);
+              group.deletedAt = new Date(now).toISOString();
+              group.deletedByAccount = { id: user.id, name: user.name };
+              appendAudit(draft, 'group_delete', user, { group });
               draft.idempotency = draft.idempotency.filter((record) => record.groupId !== groupId);
-              draft.invitations = draft.invitations.filter((invitation) => invitation.groupId !== groupId);
               if (session.groupId === groupId) session.groupId = user.memberships[0];
               draft.sessions = draft.sessions.filter((item) => item.groupId !== groupId || item.tokenHash === auth.tokenHash);
               return null;
@@ -1467,7 +1536,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               membershipCount: membershipIds(user).length,
             }));
             const cards = store.state.cards.filter((card) => card.groupId === groupId)
-              .map((card) => publicCard(card, store.state, true));
+              .map((card) => adminCard(card, store.state));
             const invitations = store.state.invitations.filter((invitation) => invitation.groupId === groupId)
               .map((invitation) => ({
                 id: invitation.id,
@@ -1477,54 +1546,60 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               }));
             securityLog('admin_group_read', 'success', req);
             sendJson(res, 200, {
-              group: { id: group.id, name: group.name, createdAt: group.createdAt },
+              group: {
+                id: group.id,
+                name: group.name,
+                createdAt: group.createdAt,
+                ...(group.deletedAt ? {
+                  deletedAt: group.deletedAt,
+                  deletedByAccount: { ...group.deletedByAccount },
+                } : {}),
+              },
               members,
               cards,
               invitations,
+              audit: (store.state.auditLog || []).filter((record) => record.groupId === groupId),
             });
             return;
           }
 
+          case '/api/admin/audit': {
+            req.auditEvent = 'admin_audit_read';
+            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+            const query = new URL(req.url, 'http://localhost').searchParams;
+            const entries = [...query.entries()];
+            if (entries.length > 1 || (entries.length === 1 && !['cardId', 'groupId', 'userId'].includes(entries[0][0]))) {
+              throw badInput('请求最多包含一个 cardId、groupId 或 userId 参数');
+            }
+            let audit = store.state.auditLog || [];
+            if (entries.length === 1) {
+              const [key, value] = entries[0];
+              validateId(value, key, key === 'cardId' ? 128 : 64);
+              audit = audit.filter((record) => key === 'userId'
+                ? record.actorUserId === value || record.targetUserId === value
+                : record[key] === value);
+            }
+            sendJson(res, 200, { audit });
+            return;
+          }
+
           case '/api/admin/members': {
-            req.auditEvent = req.method === 'PATCH' ? 'admin_member_role_update' : 'admin_member_remove';
-            if (!['PATCH', 'DELETE'].includes(req.method)) throw methodNotAllowed(['PATCH', 'DELETE']);
+            req.auditEvent = 'admin_member_remove';
+            if (req.method !== 'DELETE') throw methodNotAllowed(['DELETE']);
             const auth = adminAuth;
             consumeWrite(req, auth.tokenHash, `admin_members_${req.method.toLowerCase()}`, 20);
             const input = await readJson(req, context);
             if (!isObject(input)) throw badInput();
             const userId = validateId(input.userId, '用户 ID');
             const groupId = validateId(input.groupId, '分组 ID');
-            if (req.method === 'PATCH') {
-              if (!['admin', 'member'].includes(input.role)) throw badInput('角色仅支持 admin 或 member');
-              await mutate(context, (draft) => {
-                const { user } = assertDraftAuth(draft, auth);
-                requireAdmin(user);
-                if (userId === user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '不能修改自己的管理员角色');
-                const target = draft.users.find((item) => item.id === userId);
-                if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
-                if (!draft.groups.some((group) => group.id === groupId)) {
-                  throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
-                }
-                if (!hasGroupAccess(target, groupId)) {
-                  throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
-                }
-                if (input.role === 'member') requireRemainingAdmin(draft, target);
-                target.role = input.role;
-                return null;
-              });
-              securityLog('admin_member_role_update', 'success', req);
-              sendJson(res, 200, { updated: true, userId, groupId, role: input.role });
-              return;
-            }
             await mutate(context, (draft) => {
               const { user } = assertDraftAuth(draft, auth);
               requireAdmin(user);
               if (userId === user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '不能从分组中移除自己');
               const target = draft.users.find((item) => item.id === userId);
               if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
-              if (!draft.groups.some((group) => group.id === groupId)) {
-                throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
-              }
+              const group = activeGroup(draft, groupId);
+              if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
               if (!hasGroupAccess(target, groupId)) {
                 throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
               }
@@ -1541,6 +1616,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 target.groupInvites = (target.groupInvites || []).filter((invite) => invite.groupId !== groupId);
               }
               draft.sessions = draft.sessions.filter((session) => session.userId !== userId || session.groupId !== groupId);
+              appendAudit(draft, 'member_remove', user, { group, target });
               return null;
             });
             securityLog('admin_member_remove', 'success', req);
@@ -1570,6 +1646,10 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (credentials.kdf) target.kdf = credentials.kdf;
               delete target.totp;
               delete target.totpPending;
+              for (const targetGroupId of membershipIds(target)) {
+                const group = draft.groups.find((item) => item.id === targetGroupId);
+                if (group) appendAudit(draft, 'password_reset', user, { group, target });
+              }
               draft.sessions = draft.sessions.filter((session) => session.userId !== userId);
               return null;
             });
@@ -1601,6 +1681,10 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               }
               requireRemainingAdmin(draft, target);
               detachUserCards(draft, target);
+              for (const targetGroupId of membershipIds(target)) {
+                const group = draft.groups.find((item) => item.id === targetGroupId);
+                if (group) appendAudit(draft, 'user_delete', user, { group, target });
+              }
               draft.sessions = draft.sessions.filter((session) => session.userId !== userId);
               draft.users = draft.users.filter((item) => item.id !== userId);
               return null;
@@ -1624,14 +1708,14 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               requireAdmin(user);
               const target = draft.users.find((item) => item.id === userId);
               if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
-              if (!draft.groups.some((group) => group.id === groupId)) {
-                throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
-              }
+              const group = activeGroup(draft, groupId);
+              if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
               if (!hasGroupAccess(target, groupId)) {
                 throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
               }
               const now = Date.now();
               rotateInvite(target, draft.users, draft.invitations, now, groupId);
+              appendAudit(draft, 'invite_rotate', user, { group, target });
               const invite = inviteDetails(target, groupId);
               return { inviteCode: formatInviteCode(invite.code), inviteExpiresAt: invite.expiresAt };
             });
@@ -1652,10 +1736,20 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             await mutate(context, (draft) => {
               const { user } = assertDraftAuth(draft, auth);
               requireAdmin(user);
-              const card = draft.cards.find((item) => item.id === cardId && item.groupId === groupId);
+              const group = activeGroup(draft, groupId);
+              if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              const card = draft.cards.find((item) => item.id === cardId && item.groupId === groupId && !item.deletedAt);
               if (!card) throw new HttpError(404, 'CARD_NOT_FOUND', '贺卡不存在或已被撤下');
-              draft.cards = draft.cards.filter((item) => item.id !== cardId);
+              card.deletedAt = new Date().toISOString();
+              card.deletedByAccount = { id: user.id, name: user.name };
+              delete card.clientId;
               draft.idempotency = draft.idempotency.filter((record) => record.card.id !== cardId);
+              appendAudit(draft, 'card_delete', user, {
+                group,
+                cardId,
+                sessionHash: auth.tokenHash,
+                ip: clientIp(req),
+              });
               return null;
             });
             securityLog('card_delete', 'success', req);
@@ -1676,7 +1770,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             await mutate(context, (draft) => {
               const { user, session } = assertDraftAuth(draft, auth);
               if (!hasGroupAccess(user, input.groupId)) throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
-              if (!draft.groups.some((group) => group.id === input.groupId)) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              if (!activeGroup(draft, input.groupId)) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
               ensureGroupInvite(user, draft.users, draft.invitations, input.groupId);
               session.groupId = input.groupId;
               return null;
@@ -1699,7 +1793,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const invite = activeInviteUser(draft, inviteCode);
               if (!invite) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
               const inviter = invite.user;
-              const group = draft.groups.find((item) => item.id === invite.groupId);
+              const group = activeGroup(draft, invite.groupId);
               if (!group) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
               if (hasGroupAccess(user, group.id)) throw new HttpError(409, 'GROUP_ALREADY_JOINED', '你已经是该分组成员');
               const now = Date.now();
@@ -1768,7 +1862,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 user.totp = setup.record;
                 delete user.totpPending;
                 draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
-                return { ...createSession(draft, user), recoveryCodes: setup.recoveryCodes };
+                return { ...createSession(draft, user, auth.group.id), recoveryCodes: setup.recoveryCodes };
               });
               for (const client of [...sseClients]) {
                 if (client.userId === auth.user.id) closeSse(client);
@@ -1795,7 +1889,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               delete user.totp;
               delete user.totpPending;
               draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
-              return createSession(draft, user);
+              return createSession(draft, user, auth.group.id);
             });
             for (const client of [...sseClients]) {
               if (client.userId === auth.user.id) closeSse(client);
@@ -1816,16 +1910,19 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             }
             consumeWrite(req, auth.tokenHash, 'card_create', 30);
             const input = validateCardDraft(await readJson(req, context));
+            const groupId = auth.group.id;
+            if (input.expectedGroupId !== groupId) {
+              throw new HttpError(409, 'GROUP_CONTEXT_CHANGED', '分组上下文已变化，请刷新后重试');
+            }
             const clientId = input.clientId;
             const requestHash = sha256(JSON.stringify(input));
-            const groupId = auth.group.id;
             const userId = auth.user.id;
             const result = await mutate(context, (draft) => {
               const now = Date.now();
               draft.idempotency = Array.isArray(draft.idempotency) ? draft.idempotency : [];
               draft.idempotency = draft.idempotency.filter((record) =>
                 new Date(record.createdAt).getTime() >= now - IDEMPOTENCY_TTL_MS);
-              const { user } = assertDraftAuth(draft, auth);
+              const { user, group } = assertDraftAuth(draft, auth);
               if (clientId !== undefined) {
                 let existing = draft.idempotency.find((record) =>
                   record.groupId === groupId && record.userId === userId && record.clientId === clientId);
@@ -1842,7 +1939,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                         subject: oldCard.subject,
                         body: oldCard.body,
                         anonymous: oldCard.anonymous,
-                        ...(!oldCard.anonymous ? { authorName: oldCard.authorName } : {}),
+                        expectedGroupId: groupId,
                         paper: { ...oldCard.paper },
                         clientId,
                       })),
@@ -1860,24 +1957,37 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   return { card: publicCard(existing.card, draft), created: false };
                 }
               }
-              const cardFields = {
+              const recent = (draft.auditLog || []).filter((record) => record.event === 'card_create' &&
+                record.groupId === groupId && Date.parse(record.at) > now - CARD_RATE_WINDOW_MS);
+              const userHits = recent.filter((record) => record.actorUserId === userId);
+              if (userHits.length >= USER_CARD_RATE_LIMIT || recent.length >= GROUP_CARD_RATE_LIMIT) {
+                const userRetry = userHits.length >= USER_CARD_RATE_LIMIT
+                  ? Date.parse(userHits[0].at) + CARD_RATE_WINDOW_MS - now : 0;
+                const groupRetry = recent.length >= GROUP_CARD_RATE_LIMIT
+                  ? Date.parse(recent[0].at) + CARD_RATE_WINDOW_MS - now : 0;
+                const retryMs = Math.max(250, userRetry, groupRetry);
+                throw new HttpError(429, 'CARD_RATE_LIMITED', '贺卡发布过于频繁，请稍后重试', {
+                  'Retry-After': String(Math.max(1, Math.ceil(retryMs / 1000))),
+                });
+              }
+              const newCard = {
+                id: randomUUID(),
+                groupId,
+                createdAt: new Date(now).toISOString(),
                 recipient: input.recipient,
                 subject: input.subject,
                 body: input.body,
                 anonymous: input.anonymous,
                 paper: input.paper,
-              };
-              const newCard = {
-                id: randomUUID(),
-                groupId,
-                createdAt: new Date().toISOString(),
-                ...cardFields,
-                authorAccount: { id: userId, name: auth.user.name },
-                ...(!cardFields.anonymous ? { authorName: input.authorName } : {}),
-                ...(clientId !== undefined ? { userId, clientId } : {}),
+                authorAccount: { id: userId, name: user.name },
+                ...(!input.anonymous ? { authorName: user.name } : {}),
+                userId,
+                ...(clientId !== undefined ? { clientId } : {}),
+                createdSessionHash: auth.tokenHash,
+                createdIp: clientIp(req),
               };
               const card = publicCard(newCard, draft);
-              draft.cards = capGroupCards([newCard, ...draft.cards], groupId);
+              draft.cards.unshift(newCard);
               if (clientId !== undefined) {
                 draft.idempotency.push({
                   groupId,
@@ -1888,10 +1998,16 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   createdAt: new Date(now).toISOString(),
                 });
               }
+              appendAudit(draft, 'card_create', user, {
+                group,
+                cardId: newCard.id,
+                sessionHash: auth.tokenHash,
+                ip: clientIp(req),
+              });
               return { card, rawCard: newCard, created: true };
             });
             securityLog('card_create', result.created ? 'created' : 'idempotent_replay', req);
-            sendJson(res, result.created ? 201 : 200, { card: result.card });
+            sendJson(res, result.created ? 201 : 200, { card: result.card, groupId });
             if (result.created) broadcastCard(groupId, result.rawCard);
             return;
           }
@@ -1955,6 +2071,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
       }
       const status = error instanceof HttpError ? error.status : 500;
       const headers = error instanceof HttpError ? error.headers : {};
+      if (req.apiFailureKey && [400, 401, 403].includes(status)) {
+        apiFailureLimiter.recordFailure(req.apiFailureKey, 60_000);
+      }
       if (req.auditEvent) {
         if (status === 403 && req.authRateKeys) {
           for (const key of req.authRateKeys) (req.authFailureLimiter || authLimiter).failure(key);
