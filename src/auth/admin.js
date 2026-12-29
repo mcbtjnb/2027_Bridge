@@ -1,0 +1,1026 @@
+import './admin.css';
+import { PASSWORD_RULES, PASSWORD_SUGGESTION, passwordIsStrong } from './password.js';
+
+const TABS = [
+  ['groups', '分组'],
+  ['members', '成员'],
+  ['cards', '贺卡'],
+  ['invitations', '邀请记录'],
+];
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+let instanceCount = 0;
+
+function h(tag, className = '', text = '') {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== '') node.textContent = String(text);
+  return node;
+}
+
+function focusNode(node) {
+  if (!node || typeof node.focus !== 'function') return;
+  try { node.focus({ preventScroll: true }); } catch { node.focus(); }
+}
+
+function formatTime(value) {
+  const time = (typeof value === 'string' || typeof value === 'number') ? new Date(value).getTime() : NaN;
+  return Number.isFinite(time) ? new Date(time).toLocaleString('zh-CN') : '时间未知';
+}
+
+function formatCode(value) {
+  const text = String(value || '');
+  const compact = text.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  return compact.length === 12 ? compact.replace(/(.{4})(?=.)/g, '$1-') : text;
+}
+
+function formatExpiry(value) {
+  return value ? `有效期至：${formatTime(value)}` : '有效期：直至使用或主动轮换';
+}
+
+function errorText(error, fallback) {
+  return (error && typeof error.message === 'string' && error.message) || fallback;
+}
+
+export function createAdminPanel({
+  root,
+  session,
+  onSession = () => {},
+  onOpen = () => {},
+  onClose = () => {},
+} = {}) {
+  if (!root || typeof root.appendChild !== 'function') throw new Error('管理后台缺少挂载节点');
+  const uid = `admin-${++instanceCount}`;
+  const abort = new AbortController();
+  const { signal } = abort;
+
+  const trigger = h('button', 'admin-trigger');
+  trigger.type = 'button';
+  trigger.hidden = true;
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('aria-controls', `${uid}-dialog`);
+  const triggerLed = h('span', 'admin-trigger-led');
+  triggerLed.setAttribute('aria-hidden', 'true');
+  trigger.append(triggerLed, document.createTextNode('管理后台'));
+
+  const overlay = h('div', 'admin-overlay');
+  overlay.hidden = true;
+  overlay.innerHTML = `
+    <section class="admin-dialog" id="${uid}-dialog" role="dialog" aria-modal="true" aria-labelledby="${uid}-title" tabindex="-1">
+      <header class="admin-header">
+        <div class="admin-heading">
+          <span class="admin-eyebrow">SNOW NIGHT POST OFFICE</span>
+          <h2 class="admin-title" id="${uid}-title">管理后台</h2>
+        </div>
+        <button type="button" class="admin-btn admin-btn-quiet admin-close" data-admin-close aria-label="关闭管理后台">关闭</button>
+      </header>
+      <div class="admin-groupbar">
+        <label class="admin-group-label">管理分组<select class="admin-select admin-group-select" data-admin-group-select aria-label="选择要管理的分组"></select></label>
+        <div class="admin-groupbar-meta">
+          <p class="admin-group-summary" data-admin-group-summary></p>
+          <p class="admin-status" data-admin-load-status role="status" aria-live="polite"></p>
+        </div>
+      </div>
+      <div class="admin-tabs" role="tablist" aria-label="管理后台页签">
+        ${TABS.map(([key, label], index) => `<button type="button" class="admin-tab" role="tab" id="${uid}-tab-${key}" aria-controls="${uid}-panel-${key}" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}" data-admin-tab="${key}">${label}</button>`).join('')}
+      </div>
+      <div class="admin-body" data-admin-body>
+        <section class="admin-panel" role="tabpanel" id="${uid}-panel-groups" aria-labelledby="${uid}-tab-groups" data-admin-panel="groups">
+          <form class="admin-create-form" data-admin-create-form novalidate>
+            <label class="admin-label">新建分组名称<input class="admin-input" name="name" type="text" required maxlength="32" autocomplete="off" placeholder="输入 1–32 字的分组名称"></label>
+            <button type="submit" class="admin-btn admin-btn-primary" data-admin-action>创建分组</button>
+            <p class="admin-help">创建后你会自动加入并进入该分组。</p>
+          </form>
+          <p class="admin-status" data-admin-create-status role="alert" aria-live="polite"></p>
+          <div class="admin-group-list" data-admin-group-list></div>
+          <p class="admin-status" data-admin-groups-status role="status" aria-live="polite"></p>
+        </section>
+        <section class="admin-panel" role="tabpanel" id="${uid}-panel-members" aria-labelledby="${uid}-tab-members" data-admin-panel="members" hidden>
+          <p class="admin-help" data-admin-members-desc></p>
+          <div class="admin-invite-result" data-admin-invite-result hidden></div>
+          <div class="admin-member-list" data-admin-member-list></div>
+          <p class="admin-status" data-admin-members-status role="status" aria-live="polite"></p>
+        </section>
+        <section class="admin-panel" role="tabpanel" id="${uid}-panel-cards" aria-labelledby="${uid}-tab-cards" data-admin-panel="cards" hidden>
+          <p class="admin-help" data-admin-cards-desc></p>
+          <div class="admin-card-list" data-admin-card-list></div>
+          <p class="admin-status" data-admin-cards-status role="status" aria-live="polite"></p>
+        </section>
+        <section class="admin-panel" role="tabpanel" id="${uid}-panel-invitations" aria-labelledby="${uid}-tab-invitations" data-admin-panel="invitations" hidden>
+          <p class="admin-help" data-admin-invites-desc></p>
+          <div class="admin-invite-list" data-admin-invite-list></div>
+          <p class="admin-status" data-admin-invites-status role="status" aria-live="polite"></p>
+        </section>
+      </div>
+    </section>`;
+  root.append(trigger, overlay);
+
+  const q = (selector) => overlay.querySelector(selector);
+  const dialog = q('.admin-dialog');
+  const closeButton = q('[data-admin-close]');
+  const bodyEl = q('[data-admin-body]');
+  const groupSelect = q('[data-admin-group-select]');
+  const groupSummary = q('[data-admin-group-summary]');
+  const loadStatus = q('[data-admin-load-status]');
+  const createForm = q('[data-admin-create-form]');
+  const createInput = createForm.elements.name;
+  const createStatus = q('[data-admin-create-status]');
+  const groupList = q('[data-admin-group-list]');
+  const groupsStatus = q('[data-admin-groups-status]');
+  const membersDesc = q('[data-admin-members-desc]');
+  const inviteResult = q('[data-admin-invite-result]');
+  const membersList = q('[data-admin-member-list]');
+  const membersStatus = q('[data-admin-members-status]');
+  const cardsDesc = q('[data-admin-cards-desc]');
+  const cardsList = q('[data-admin-card-list]');
+  const cardsStatus = q('[data-admin-cards-status]');
+  const invitesDesc = q('[data-admin-invites-desc]');
+  const invitesList = q('[data-admin-invite-list]');
+  const invitesStatus = q('[data-admin-invites-status]');
+
+  let current = null;
+  let openState = false;
+  let destroyed = false;
+  let activeTab = 'groups';
+  let groups = [];
+  let detail = null;
+  let selectedGroupId = '';
+  let loadSeq = 0;
+  let actionSeq = 0;
+  let actionPending = false;
+  let loading = false;
+  let rotatedInvite = null;
+  let returnFocus = null;
+  let inerted = [];
+  let prevBodyOverflow = '';
+
+  function setStatus(node, text = '', kind = '') {
+    if (!node) return;
+    node.textContent = text;
+    node.dataset.kind = kind;
+    if (node.hasAttribute('aria-live')) node.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+  }
+
+  function clearPanelStatuses() {
+    [createStatus, groupsStatus, membersStatus, cardsStatus, invitesStatus].forEach((node) => setStatus(node));
+  }
+
+  function actionButton(label, onClick, className = 'admin-btn') {
+    const button = h('button', `${className}`, label);
+    button.type = 'button';
+    button.dataset.adminAction = '';
+    button.disabled = actionPending;
+    if (onClick) button.addEventListener('click', onClick);
+    return button;
+  }
+
+  function syncBusy() {
+    dialog.setAttribute('aria-busy', String(actionPending || loading));
+    overlay.querySelectorAll('[data-admin-action]').forEach((button) => { button.disabled = actionPending; });
+    groupSelect.disabled = actionPending || loading || groups.length === 0;
+  }
+
+  function groupNameOf(groupId) {
+    return groups.find((group) => group.id === groupId)?.name
+      || (detail?.group?.id === groupId ? detail.group.name : '')
+      || groupId || '未知分组';
+  }
+
+  function renderGroupOptions() {
+    const previous = groupSelect.value;
+    const options = groups.map((group) => {
+      const option = h('option', '', group.name);
+      option.value = group.id;
+      return option;
+    });
+    groupSelect.replaceChildren(...options);
+    const value = groups.some((group) => group.id === selectedGroupId)
+      ? selectedGroupId
+      : (groups.some((group) => group.id === previous) ? previous : groups[0]?.id || '');
+    groupSelect.value = value;
+    groupSelect.disabled = actionPending || loading || groups.length === 0;
+    renderGroupSummary();
+  }
+
+  function renderGroupSummary() {
+    if (detail && detail.group && detail.group.id === selectedGroupId) {
+      const members = Array.isArray(detail.members) ? detail.members.length : 0;
+      const cards = Array.isArray(detail.cards) ? detail.cards.length : 0;
+      groupSummary.textContent = `正在管理：${detail.group.name}（${members} 名成员 · ${cards} 张贺卡）`;
+    } else if (selectedGroupId) {
+      groupSummary.textContent = `正在管理：${groupNameOf(selectedGroupId)}`;
+    } else {
+      groupSummary.textContent = '';
+    }
+  }
+
+  function renderInviteResult() {
+    inviteResult.replaceChildren();
+    inviteResult.hidden = !(rotatedInvite && rotatedInvite.groupId === selectedGroupId);
+    if (inviteResult.hidden) return;
+    const codeEl = h('code', 'admin-invite-code', rotatedInvite.code);
+    codeEl.tabIndex = 0;
+    const status = h('p', 'admin-status');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    const head = h('div', 'admin-invite-result-head');
+    head.append(
+      h('strong', 'admin-invite-result-title', `「${rotatedInvite.userName}」的新邀请码`),
+      h('p', 'admin-help', formatExpiry(rotatedInvite.expiresAt)),
+    );
+    const row = h('div', 'admin-invite-code-row');
+    const copyBtn = h('button', 'admin-btn', '复制邀请码');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', async () => {
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(codeEl.textContent);
+          setStatus(status, '邀请码已复制。', 'success');
+          return;
+        } catch {}
+      }
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(codeEl);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      } catch {}
+      focusNode(codeEl);
+      setStatus(status, '自动复制失败，已选中上方邀请码文本，请手动复制（Ctrl/⌘+C 或长按复制）。', 'error');
+    });
+    row.append(codeEl, copyBtn);
+    inviteResult.append(head, row, h('p', 'admin-help', '新邀请码仅保留在本次查看中，关闭面板或切换分组后将不再显示。'), status);
+  }
+
+  function buildConfirmBox({ title, description, confirmLabel, inputLabel = '', confirmValue = null, onConfirm }) {
+    const box = h('form', 'admin-confirm');
+    box.noValidate = true;
+    box.append(h('p', 'admin-confirm-title', title));
+    if (description) box.append(h('p', 'admin-help', description));
+    let input = null;
+    if (inputLabel) {
+      const label = h('label', 'admin-label', inputLabel);
+      input = h('input', 'admin-input');
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      if (confirmValue) input.placeholder = confirmValue;
+      label.append(input);
+      box.append(label);
+    }
+    const status = h('p', 'admin-status');
+    status.setAttribute('role', 'alert');
+    status.setAttribute('aria-live', 'polite');
+    const actions = h('div', 'admin-actions');
+    const cancel = h('button', 'admin-btn admin-btn-quiet', '取消');
+    cancel.type = 'button';
+    const ok = h('button', 'admin-btn admin-btn-danger', confirmLabel);
+    ok.type = 'submit';
+    ok.dataset.adminAction = '';
+    ok.disabled = actionPending;
+    actions.append(cancel, ok);
+    box.append(status, actions);
+    cancel.addEventListener('click', () => {
+      if (input) input.value = '';
+      const slot = box.parentNode;
+      box.remove();
+      if (slot?.classList?.contains('admin-inline-slot')) slot.hidden = true;
+    });
+    box.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const value = input ? input.value : '';
+      if (confirmValue !== null && value !== confirmValue) {
+        setStatus(status, inputLabel.includes('组') ? '输入的分组名称不一致，请输入完整分组名称。' : '输入的用户名不一致，请输入完整用户名。', 'error');
+        focusNode(input);
+        return;
+      }
+      onConfirm(value, (message) => setStatus(status, message, 'error'));
+    });
+    box._focusTarget = input || ok;
+    return box;
+  }
+
+  function mountConfirm(slot, box) {
+    slot.replaceChildren(box);
+    slot.hidden = false;
+    focusNode(box._focusTarget);
+  }
+
+  function buildPasswordResetBox(member, onDone) {
+    const form = h('form', 'admin-confirm');
+    form.noValidate = true;
+    form.append(
+      h('p', 'admin-confirm-title', `重置「${member.name}」的密码`),
+      h('p', 'admin-help', `密码需 8–64 位，包含大写字母、小写字母和数字。${PASSWORD_SUGGESTION}。重置后该成员的动态验证将被停用，其所有登录会话失效。`),
+    );
+    const passwordLabel = h('label', 'admin-label', '新密码');
+    const passwordInput = h('input', 'admin-input');
+    passwordInput.type = 'password';
+    passwordInput.name = 'password';
+    passwordInput.required = true;
+    passwordInput.minLength = 8;
+    passwordInput.maxLength = 64;
+    passwordInput.autocomplete = 'new-password';
+    passwordLabel.append(passwordInput);
+
+    const rules = h('div', 'admin-rules');
+    rules.setAttribute('aria-label', '密码强度要求');
+    const ruleNodes = PASSWORD_RULES.map((rule) => {
+      const span = h('span', '', rule.label);
+      span.dataset.rule = rule.id;
+      rules.append(span);
+      return { rule, span };
+    });
+    rules.append(h('span', 'admin-rules-note', PASSWORD_SUGGESTION));
+
+    const confirmLabelEl = h('label', 'admin-label', '确认新密码');
+    const confirmInput = h('input', 'admin-input');
+    confirmInput.type = 'password';
+    confirmInput.name = 'confirmPassword';
+    confirmInput.required = true;
+    confirmInput.minLength = 8;
+    confirmInput.maxLength = 64;
+    confirmInput.autocomplete = 'new-password';
+    confirmLabelEl.append(confirmInput);
+
+    const status = h('p', 'admin-status');
+    status.setAttribute('role', 'alert');
+    status.setAttribute('aria-live', 'polite');
+    const actions = h('div', 'admin-actions');
+    const cancel = h('button', 'admin-btn admin-btn-quiet', '取消');
+    cancel.type = 'button';
+    cancel.addEventListener('click', () => {
+      passwordInput.value = '';
+      confirmInput.value = '';
+      const slot = form.parentNode;
+      form.remove();
+      if (slot?.classList?.contains('admin-inline-slot')) slot.hidden = true;
+    });
+    const ok = h('button', 'admin-btn admin-btn-primary', '确认重置密码');
+    ok.type = 'submit';
+    ok.dataset.adminAction = '';
+    ok.disabled = actionPending;
+    actions.append(cancel, ok);
+    form.append(passwordLabel, rules, confirmLabelEl, status, actions);
+
+    passwordInput.addEventListener('input', () => {
+      ruleNodes.forEach(({ rule, span }) => { span.dataset.met = String(rule.test(passwordInput.value)); });
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const password = passwordInput.value;
+      if (!passwordIsStrong(password)) {
+        setStatus(status, '密码须为 8–64 位，且同时包含大写字母、小写字母和数字。', 'error');
+        focusNode(passwordInput);
+        return;
+      }
+      if (password !== confirmInput.value) {
+        setStatus(status, '两次输入的密码不一致。', 'error');
+        focusNode(confirmInput);
+        return;
+      }
+      onDone(password, confirmInput.value, (message) => setStatus(status, message, 'error'));
+    });
+    form._focusTarget = passwordInput;
+    return form;
+  }
+
+  function renderGroupsTab() {
+    groupList.replaceChildren();
+    const summaryById = new Map(groups.map((group) => [group.id, group]));
+
+    const list = groups.length ? groups : (detail?.group ? [{ ...detail.group, memberCount: detail.members?.length, cardCount: detail.cards?.length }] : []);
+    if (!list.length) {
+      groupList.append(h('div', 'admin-empty', loading ? '正在加载分组列表…' : '暂时没有可管理的分组。'));
+      return;
+    }
+    list.forEach((group) => {
+      const item = h('article', 'admin-item');
+      if (group.id === selectedGroupId) item.classList.add('is-selected');
+      const head = h('div', 'admin-item-head');
+      head.append(h('h3', 'admin-item-title', group.name));
+      if (group.id === selectedGroupId) head.append(h('span', 'admin-badge admin-badge-accent', '当前管理'));
+      const meta = h('dl', 'admin-meta');
+      meta.append(
+        h('dt', '', '成员数'), h('dd', '', String(group.memberCount ?? '—')),
+        h('dt', '', '贺卡数'), h('dd', '', String(group.cardCount ?? '—')),
+      );
+      const actions = h('div', 'admin-actions');
+      const selectBtn = actionButton(group.id === selectedGroupId ? '正在管理此分组' : '选择管理', () => {
+        if (group.id !== selectedGroupId) switchGroup(group.id);
+      });
+      selectBtn.disabled = group.id === selectedGroupId || actionPending;
+      delete selectBtn.dataset.adminAction;
+      const slot = h('div', 'admin-inline-slot');
+      slot.hidden = true;
+      const renameBtn = actionButton('重命名', () => {
+        const form = h('form', 'admin-confirm');
+        form.noValidate = true;
+        form.append(h('p', 'admin-confirm-title', `重命名「${group.name}」`));
+        const label = h('label', 'admin-label', '新分组名称');
+        const input = h('input', 'admin-input');
+        input.type = 'text';
+        input.required = true;
+        input.maxLength = 32;
+        input.value = group.name;
+        label.append(input);
+        const status = h('p', 'admin-status');
+        status.setAttribute('role', 'alert');
+        const row = h('div', 'admin-actions');
+        const cancel = h('button', 'admin-btn admin-btn-quiet', '取消');
+        cancel.type = 'button';
+        cancel.addEventListener('click', () => { slot.hidden = true; slot.replaceChildren(); });
+        const ok = h('button', 'admin-btn admin-btn-primary', '保存名称');
+        ok.type = 'submit';
+        ok.dataset.adminAction = '';
+        ok.disabled = actionPending;
+        row.append(cancel, ok);
+        form.append(label, row, status);
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          const name = input.value.trim();
+          if (!name || name.length > 32) {
+            setStatus(status, '分组名称须为 1–32 字。', 'error');
+            return;
+          }
+          runMutation({
+            statusEl: groupsStatus,
+            pendingText: `正在将分组重命名为「${name}」…`,
+            run: () => session.renameAdminGroup(group.id, name),
+            successText: `分组「${group.name}」已重命名为「${name}」。`,
+          });
+        });
+        mountConfirm(slot, form);
+      });
+      const deleteBtn = actionButton('删除分组', () => {
+        const summary = summaryById.get(group.id);
+        const extra = summary ? `（现有 ${summary.memberCount ?? '?'} 名成员、${summary.cardCount ?? '?'} 张贺卡）` : '';
+        mountConfirm(slot, buildConfirmBox({
+          title: `确认删除分组「${group.name}」？`,
+          description: `此操作会永久删除该分组及其中的贺卡、邀请记录${extra}，无法撤销。请输入完整分组名称以确认。`,
+          confirmLabel: '确认删除分组',
+          inputLabel: '输入完整分组名称',
+          confirmValue: group.name,
+          onConfirm: (value, showError) => {
+            if (!value.trim()) { showError('请输入完整分组名称。'); return; }
+            runMutation({
+              statusEl: groupsStatus,
+              pendingText: `正在删除分组「${group.name}」…`,
+              run: () => session.deleteAdminGroup(group.id, value),
+              after: () => { if (selectedGroupId === group.id) selectedGroupId = ''; },
+              successText: `分组「${group.name}」已删除。`,
+            });
+          },
+        }));
+      });
+      deleteBtn.classList.add('admin-btn-danger');
+      renameBtn.classList.add('admin-btn-quiet');
+      selectBtn.classList.add('admin-btn-primary');
+      actions.append(selectBtn, renameBtn, deleteBtn);
+      item.append(head, meta, actions, slot);
+      groupList.append(item);
+    });
+  }
+
+  function renderMembers() {
+    membersList.replaceChildren();
+    inviteResult.replaceChildren();
+    if (!detail || detail.group?.id !== selectedGroupId) {
+      inviteResult.hidden = true;
+      membersDesc.textContent = '';
+      membersList.append(h('div', 'admin-empty', selectedGroupId && loading ? '正在加载成员…' : '请选择上方分组以查看成员。'));
+      return;
+    }
+    const members = Array.isArray(detail.members) ? detail.members : [];
+    membersDesc.textContent = `「${detail.group.name}」共有 ${members.length} 名成员。角色与权限由服务端校验。`;
+    renderInviteResult();
+
+    members.forEach((member) => {
+      const isSelf = member.id === current?.user?.id;
+      const item = h('article', 'admin-item admin-member');
+      const head = h('div', 'admin-item-head');
+      head.append(
+        h('h3', 'admin-item-title', member.name),
+        h('span', `admin-badge${member.isAdmin ? ' admin-badge-accent' : ''}`, member.isAdmin ? '管理员' : '普通成员'),
+        h('span', `admin-badge${member.totpEnabled ? ' admin-badge-ok' : ''}`, member.totpEnabled ? 'TOTP 已启用' : 'TOTP 未启用'),
+      );
+      const meta = h('dl', 'admin-meta');
+      meta.append(
+        h('dt', '', '默认分组'), h('dd', '', groupNameOf(member.defaultGroupId)),
+        h('dt', '', '所属分组数'), h('dd', '', `${member.membershipCount ?? '—'} 个`),
+        h('dt', '', '注册时间'), h('dd', '', member.createdAt ? formatTime(member.createdAt) : '—'),
+      );
+      item.append(head, meta);
+
+      if (isSelf) {
+        item.append(h('p', 'admin-self-note', '当前账号，请在个人中心管理'));
+        membersList.append(item);
+        return;
+      }
+
+      const actions = h('div', 'admin-actions');
+      const slot = h('div', 'admin-inline-slot');
+      slot.hidden = true;
+      const groupId = selectedGroupId;
+
+      const roleBtn = actionButton(member.isAdmin ? '撤销管理员' : '授予管理员', () => {
+        mountConfirm(slot, buildConfirmBox({
+          title: member.isAdmin ? `撤销「${member.name}」的管理员权限？` : `授予「${member.name}」管理员权限？`,
+          description: member.isAdmin
+            ? '撤销后对方将失去管理员权限。若对方是最后一位管理员，服务端会拒绝操作。'
+            : '授予后对方将可以管理全站所有分组、成员、贺卡与邀请码，请确认对方可信。',
+          confirmLabel: member.isAdmin ? '确认撤销管理员' : '确认授予管理员',
+          onConfirm: () => runMutation({
+            statusEl: membersStatus,
+            pendingText: `正在更新「${member.name}」的角色…`,
+            run: () => session.updateAdminMemberRole({ userId: member.id, groupId, role: member.isAdmin ? 'member' : 'admin' }),
+            successText: member.isAdmin ? `已撤销「${member.name}」的管理员角色。` : `已授予「${member.name}」管理员角色。`,
+          }),
+        }));
+      });
+
+      const inviteBtn = actionButton('轮换本组邀请码', () => {
+        mountConfirm(slot, buildConfirmBox({
+          title: `轮换「${member.name}」在本组的邀请码？`,
+          description: `旧邀请码将立即失效，之后使用新邀请码加入「${groupNameOf(groupId)}」。`,
+          confirmLabel: '确认轮换',
+          onConfirm: (_value, showError) => {
+            rotatedInvite = null;
+            renderInviteResult();
+            runMutation({
+              statusEl: membersStatus,
+              pendingText: `正在为「${member.name}」轮换邀请码…`,
+              run: () => session.rotateAdminInvite({ userId: member.id, groupId }),
+              after: (result) => {
+                if (result && typeof result.inviteCode === 'string' && result.inviteCode) {
+                  rotatedInvite = { userId: member.id, userName: member.name, groupId, code: formatCode(result.inviteCode), expiresAt: result.inviteExpiresAt ?? null };
+                }
+              },
+              successText: `已为「${member.name}」生成新邀请码，请在上方查看并复制。`,
+            });
+          },
+        }));
+      });
+
+      const passwordBtn = actionButton('重置密码', () => {
+        const form = buildPasswordResetBox(member, (password, confirmPassword) => {
+          runMutation({
+            statusEl: membersStatus,
+            pendingText: `正在重置「${member.name}」的密码…`,
+            run: () => session.resetAdminUserPassword({ userId: member.id, password, confirmPassword }),
+            onSuccess: () => form.reset(),
+            successText: `已重置「${member.name}」的密码，其旧会话与动态验证已失效。`,
+          });
+        });
+        mountConfirm(slot, form);
+      });
+
+      const removeBtn = actionButton('移出本组', () => {
+        mountConfirm(slot, buildConfirmBox({
+          title: `将「${member.name}」移出「${groupNameOf(groupId)}」？`,
+          description: '移出后对方将无法再访问本组，本组内该成员发出的贺卡会保留署名快照。若这是对方唯一所属的分组，服务端会拒绝移除。',
+          confirmLabel: '确认移出本组',
+          onConfirm: (_value, showError) => runMutation({
+            statusEl: membersStatus,
+            pendingText: `正在将「${member.name}」移出本组…`,
+            run: () => session.removeAdminMember({ userId: member.id, groupId }),
+            successText: `已将「${member.name}」移出本组。`,
+          }),
+        }));
+      });
+
+      const deleteBtn = actionButton('删除账号', () => {
+        mountConfirm(slot, buildConfirmBox({
+          title: `永久删除账号「${member.name}」？`,
+          description: '账号及其所有分组资格、登录会话都会被删除，操作不可撤销。请输入该账号的完整用户名以确认。',
+          confirmLabel: '确认删除账号',
+          inputLabel: '输入完整用户名',
+          confirmValue: member.name,
+          onConfirm: (value, showError) => {
+            if (!value.trim()) { showError('请输入完整用户名。'); return; }
+            runMutation({
+              statusEl: membersStatus,
+              pendingText: `正在删除账号「${member.name}」…`,
+              run: () => session.deleteAdminUser({ userId: member.id, confirmName: value }),
+              successText: `账号「${member.name}」已删除。`,
+            });
+          },
+        }));
+      });
+
+      removeBtn.classList.add('admin-btn-danger');
+      deleteBtn.classList.add('admin-btn-danger');
+      roleBtn.classList.add('admin-btn-quiet');
+      inviteBtn.classList.add('admin-btn-quiet');
+      passwordBtn.classList.add('admin-btn-quiet');
+      actions.append(roleBtn, inviteBtn, passwordBtn, removeBtn, deleteBtn);
+      item.append(actions, slot);
+      membersList.append(item);
+    });
+  }
+
+  function renderCards() {
+    cardsList.replaceChildren();
+    if (!detail || detail.group?.id !== selectedGroupId) {
+      cardsDesc.textContent = '';
+      cardsList.append(h('div', 'admin-empty', selectedGroupId && loading ? '正在加载贺卡…' : '请选择上方分组以查看贺卡。'));
+      return;
+    }
+    const cards = Array.isArray(detail.cards) ? detail.cards : [];
+    const memberIds = new Set((Array.isArray(detail.members) ? detail.members : []).map((member) => member.id));
+    cardsDesc.textContent = `「${detail.group.name}」共 ${cards.length} 张贺卡。此处展示完整内容与真实作者账号，仅管理员可见。`;
+    if (!cards.length) {
+      cardsList.append(h('div', 'admin-empty', '这个分组还没有贺卡，雪夜暂静。'));
+      return;
+    }
+    cards.forEach((card) => {
+      const item = h('article', 'admin-item admin-card-item');
+      const head = h('div', 'admin-item-head');
+      head.append(
+        h('h3', 'admin-item-title', card.subject || '（无主题）'),
+        h('span', 'admin-badge', card.anonymous ? '匿名贺卡' : '署名贺卡'),
+      );
+      const meta = h('dl', 'admin-meta');
+      let authorText;
+      if (card.authorUser?.id && memberIds.has(card.authorUser.id)) {
+        authorText = `${card.authorUser.name}（当前成员）`;
+      } else if (card.authorUser) {
+        authorText = `${card.authorUser.name}（账号已移除或已不在本组）`;
+      } else {
+        authorText = '账号已移除或作者信息不可用';
+      }
+      meta.append(
+        h('dt', '', '收信人'), h('dd', '', card.recipient || '—'),
+        h('dt', '', '署名'), h('dd', '', card.anonymous ? '匿名（未公开署名）' : (card.authorName || '未署名')),
+        h('dt', '', '作者账号'), h('dd', '', authorText),
+        h('dt', '', '投递时间'), h('dd', '', formatTime(card.createdAt)),
+        h('dt', '', '信纸'), h('dd', '', [card.paper?.colorName, card.paper?.patternName].filter(Boolean).join(' · ') || '—'),
+      );
+      const body = h('p', 'admin-card-body', card.body || '');
+      const actions = h('div', 'admin-actions');
+      const slot = h('div', 'admin-inline-slot');
+      slot.hidden = true;
+      const delBtn = actionButton('撤下贺卡', () => {
+        mountConfirm(slot, buildConfirmBox({
+          title: `确认撤下贺卡「${card.subject || '无主题'}」？`,
+          description: '贺卡将从分组中移除，不可恢复。',
+          confirmLabel: '确认撤卡',
+          onConfirm: () => runMutation({
+            statusEl: cardsStatus,
+            pendingText: '正在撤下贺卡…',
+            run: () => session.deleteAdminCard({ cardId: card.id, groupId: selectedGroupId }),
+            successText: '贺卡已撤下。',
+          }),
+        }));
+      });
+      delBtn.classList.add('admin-btn-danger');
+      actions.append(delBtn);
+      item.append(head, meta, body, actions, slot);
+      cardsList.append(item);
+    });
+  }
+
+  function renderInvitations() {
+    invitesList.replaceChildren();
+    if (!detail || detail.group?.id !== selectedGroupId) {
+      invitesDesc.textContent = '';
+      invitesList.append(h('div', 'admin-empty', selectedGroupId && loading ? '正在加载邀请记录…' : '请选择上方分组以查看邀请记录。'));
+      return;
+    }
+    const invitations = Array.isArray(detail.invitations) ? detail.invitations : [];
+    invitesDesc.textContent = `「${detail.group.name}」共 ${invitations.length} 条已使用的邀请记录。`;
+    if (!invitations.length) {
+      invitesList.append(h('div', 'admin-empty', '本组还没有已使用的邀请记录。'));
+      return;
+    }
+    invitations.forEach((invitation) => {
+      const item = h('article', 'admin-item');
+      const meta = h('dl', 'admin-meta admin-invite-meta');
+      meta.append(
+        h('dt', '', '邀请人'), h('dd', '', invitation.inviterName || '—'),
+        h('dt', '', '被邀请人'), h('dd', '', invitation.inviteeName || '—'),
+        h('dt', '', '使用时间'), h('dd', '', formatTime(invitation.usedAt)),
+      );
+      item.append(meta);
+      invitesList.append(item);
+    });
+  }
+
+  function renderAll() {
+    renderGroupSummary();
+    renderGroupsTab();
+    renderMembers();
+    renderCards();
+    renderInvitations();
+  }
+
+  function clearDynamicDom() {
+    [groupList, membersList, cardsList, invitesList, inviteResult].forEach((node) => node.replaceChildren());
+    inviteResult.hidden = true;
+    groupSelect.replaceChildren();
+    [groupSummary, membersDesc, cardsDesc, invitesDesc].forEach((node) => { node.textContent = ''; });
+    setStatus(loadStatus);
+    clearPanelStatuses();
+    createInput.value = '';
+  }
+
+  function isAlive(seq) {
+    return !destroyed && openState && seq === loadSeq && current?.isAdmin === true;
+  }
+
+  async function loadData() {
+    if (destroyed || !openState || current?.isAdmin !== true) return;
+    const seq = ++loadSeq;
+    loading = true;
+    syncBusy();
+    setStatus(loadStatus, groups.length ? '正在更新分组信息…' : '正在加载分组列表…');
+    try {
+      const rawGroups = typeof session?.listAdminGroups === 'function' ? await session.listAdminGroups() : null;
+      if (!isAlive(seq)) return;
+      const list = Array.isArray(rawGroups) ? rawGroups : rawGroups?.groups;
+      groups = Array.isArray(list) ? list.filter((group) => group && typeof group.id === 'string') : [];
+      const fallbackId = groups.some((group) => group.id === current?.group?.id) ? current.group.id : (groups[0]?.id || '');
+      const nextId = groups.some((group) => group.id === selectedGroupId) ? selectedGroupId : fallbackId;
+      if (nextId !== selectedGroupId) {
+        selectedGroupId = nextId;
+        rotatedInvite = null;
+      }
+      renderGroupOptions();
+
+      if (!selectedGroupId) {
+        detail = null;
+        loading = false;
+        syncBusy();
+        setStatus(loadStatus);
+        renderAll();
+        return;
+      }
+      detail = null;
+      renderAll();
+      setStatus(loadStatus, `正在加载「${groupNameOf(selectedGroupId)}」的详情…`);
+      const rawDetail = typeof session?.readAdminGroup === 'function' ? await session.readAdminGroup(selectedGroupId) : null;
+      if (!isAlive(seq)) return;
+      detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : { group: { id: selectedGroupId, name: selectedGroupId }, members: [], cards: [], invitations: [] };
+      loading = false;
+      syncBusy();
+      setStatus(loadStatus);
+      renderAll();
+    } catch (error) {
+      if (!isAlive(seq) || error?.code === 'STALE_REQUEST' || error?.name === 'AbortError') return;
+      loading = false;
+      syncBusy();
+      setStatus(loadStatus, errorText(error, '加载分组数据失败，请稍后重试。'), 'error');
+      renderAll();
+    }
+  }
+
+  function switchGroup(groupId) {
+    selectedGroupId = groupId;
+    loadSeq += 1;
+    rotatedInvite = null;
+    detail = null;
+    clearPanelStatuses();
+    groupSelect.value = groupId;
+    bodyEl.scrollTop = 0;
+    loadData();
+  }
+
+  async function runMutation({ statusEl, pendingText, run, after, onSuccess, successText, refreshSession = true }) {
+    if (actionPending || !openState || current?.isAdmin !== true || destroyed) return;
+    const token = actionSeq;
+    actionPending = true;
+    syncBusy();
+    setStatus(statusEl, pendingText || '正在处理…');
+    try {
+      const result = await run();
+      if (destroyed || token !== actionSeq || current?.isAdmin !== true) return;
+      if (refreshSession) {
+        const next = await session.refresh();
+        if (next && !destroyed && token === actionSeq && current?.isAdmin === true) {
+          current = next;
+          try { onSession(next); } catch {}
+        }
+      } else if (result && result.user && result.group) {
+        current = result;
+        try { onSession(result); } catch {}
+      }
+      if (destroyed || token !== actionSeq || current?.isAdmin !== true) return;
+      if (after) after(result);
+      if (onSuccess) onSuccess(result);
+      await loadData();
+      if (!destroyed && token === actionSeq && current?.isAdmin === true) setStatus(statusEl, successText || '操作已完成。', 'success');
+    } catch (error) {
+      if (destroyed || token !== actionSeq) return;
+      if (error?.code === 'STALE_REQUEST' || error?.name === 'AbortError') {
+        setStatus(statusEl, '会话状态已变化，本次操作结果未确认，请刷新后查看。');
+      } else {
+        setStatus(statusEl, errorText(error, '操作失败，请稍后重试。'), 'error');
+      }
+    } finally {
+      if (token === actionSeq) {
+        actionPending = false;
+        syncBusy();
+      }
+    }
+  }
+
+  function setTab(tab, moveFocus = false) {
+    if (!TABS.some(([key]) => key === tab)) return;
+    activeTab = tab;
+    overlay.querySelectorAll('[data-admin-tab]').forEach((button) => {
+      const selected = button.dataset.adminTab === tab;
+      button.setAttribute('aria-selected', String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      if (selected && moveFocus) focusNode(button);
+    });
+    overlay.querySelectorAll('[data-admin-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.adminPanel !== tab;
+    });
+  }
+
+  function blockBackground() {
+    const parent = overlay.parentElement;
+    if (parent) {
+      inerted = [...parent.children].filter((node) => node !== overlay).map((node) => ({ node, wasInert: Boolean(node.inert) }));
+      inerted.forEach(({ node }) => { node.inert = true; });
+    }
+    prevBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+  }
+
+  function unblockBackground() {
+    inerted.forEach(({ node, wasInert }) => { node.inert = wasInert; });
+    inerted = [];
+    document.body.style.overflow = prevBodyOverflow;
+  }
+
+  function openPanel() {
+    if (destroyed || openState || !current || current.isAdmin !== true) return;
+    openState = true;
+    const active = document.activeElement;
+    returnFocus = active && active !== document.body && active !== document.documentElement && !overlay.contains(active) ? active : trigger;
+    overlay.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true');
+    blockBackground();
+    try { onOpen(); } catch {}
+    focusNode(closeButton);
+    loadData();
+  }
+
+  function closePanel({ restoreFocus = true } = {}) {
+    const wasOpen = openState;
+    openState = false;
+    overlay.hidden = true;
+    trigger.setAttribute('aria-expanded', 'false');
+    loadSeq += 1;
+    actionSeq += 1;
+    actionPending = false;
+    loading = false;
+    groups = [];
+    detail = null;
+    rotatedInvite = null;
+    selectedGroupId = '';
+    clearDynamicDom();
+    syncBusy();
+    if (wasOpen) unblockBackground();
+
+    const target = returnFocus;
+    returnFocus = null;
+    if (restoreFocus && wasOpen) {
+      const usable = target && target !== trigger && target.isConnected !== false && !target.disabled
+        && !(typeof target.closest === 'function' && target.closest('[hidden], [inert]'));
+      focusNode(usable ? target : (trigger.hidden ? null : trigger));
+    }
+    if (wasOpen) {
+      try { onClose(); } catch {}
+    }
+  }
+
+  function setSession(next) {
+    if (destroyed) return;
+    if (!next || next.isAdmin !== true || !next.user?.id) {
+      current = null;
+      trigger.hidden = true;
+      selectedGroupId = '';
+      closePanel({ restoreFocus: false });
+      return;
+    }
+    const changedUser = !current?.user?.id || current.user.id !== next.user.id;
+    current = next;
+    trigger.hidden = false;
+    if (changedUser) {
+      selectedGroupId = '';
+      if (openState) closePanel({ restoreFocus: false });
+    } else if (openState) {
+      renderGroupSummary();
+    }
+  }
+
+  function focusableInDialog() {
+    return [...dialog.querySelectorAll(FOCUSABLE)].filter((node) => !node.closest('[hidden]'));
+  }
+
+  function onKeydown(event) {
+    if (!openState || destroyed) return;
+    if (event.key === 'Escape') {
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closePanel();
+      return;
+    }
+    if (event.key === 'Tab') {
+      const items = focusableInDialog();
+      if (!items.length) {
+        event.preventDefault();
+        focusNode(dialog);
+        return;
+      }
+      const index = items.indexOf(document.activeElement);
+      if (event.shiftKey && index <= 0) {
+        event.preventDefault();
+        focusNode(items[items.length - 1]);
+      } else if (!event.shiftKey && (index === -1 || index === items.length - 1)) {
+        event.preventDefault();
+        focusNode(items[0]);
+      }
+    }
+  }
+
+  function onFocusIn(event) {
+    if (!openState || destroyed) return;
+    if (event.target && dialog.contains(event.target)) return;
+    focusNode(focusableInDialog()[0] || dialog);
+  }
+
+  trigger.addEventListener('click', () => openPanel(), { signal });
+  closeButton.addEventListener('click', () => closePanel(), { signal });
+
+  let pressedOnOverlay = false;
+  overlay.addEventListener('pointerdown', (event) => { pressedOnOverlay = event.target === overlay; }, { signal });
+  overlay.addEventListener('click', (event) => {
+    if (event.target === overlay && pressedOnOverlay) closePanel();
+    pressedOnOverlay = false;
+  }, { signal });
+
+  groupSelect.addEventListener('change', () => {
+    if (groupSelect.value && groupSelect.value !== selectedGroupId) switchGroup(groupSelect.value);
+  }, { signal });
+
+  overlay.querySelectorAll('[data-admin-tab]').forEach((button) => {
+    button.addEventListener('click', () => setTab(button.dataset.adminTab), { signal });
+    button.addEventListener('keydown', (event) => {
+      const index = TABS.findIndex(([key]) => key === button.dataset.adminTab);
+      let nextIndex = null;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % TABS.length;
+      if (event.key === 'ArrowLeft') nextIndex = (index - 1 + TABS.length) % TABS.length;
+      if (event.key === 'Home') nextIndex = 0;
+      if (event.key === 'End') nextIndex = TABS.length - 1;
+      if (nextIndex !== null) {
+        event.preventDefault();
+        setTab(TABS[nextIndex][0], true);
+      }
+    }, { signal });
+  });
+
+  createForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (actionPending) return;
+    const name = createInput.value.trim();
+    if (!name || name.length > 32) {
+      setStatus(createStatus, '分组名称须为 1–32 字。', 'error');
+      focusNode(createInput);
+      return;
+    }
+    runMutation({
+      statusEl: createStatus,
+      pendingText: `正在创建分组「${name}」…`,
+      refreshSession: false,
+      run: () => session.createGroup(name),
+      after: (next) => {
+        createInput.value = '';
+        if (next?.group?.id) selectedGroupId = next.group.id;
+      },
+      successText: `分组「${name}」已创建并选中。`,
+    });
+  }, { signal });
+
+  document.addEventListener('keydown', onKeydown, { capture: true, signal });
+  document.addEventListener('focusin', onFocusIn, { signal });
+
+  return {
+    setSession,
+    close: () => closePanel(),
+    destroy() {
+      if (destroyed) return;
+      closePanel({ restoreFocus: false });
+      destroyed = true;
+      abort.abort();
+      trigger.remove();
+      overlay.remove();
+    },
+    get isOpen() {
+      return openState && !destroyed;
+    },
+  };
+}

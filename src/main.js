@@ -19,6 +19,7 @@ import { createCardLibrary } from './cards/cardLibrary.js';
 import { NEW_YEAR_AT, newYearPreviewRequested, scheduleNewYearUnlock } from './cards/newYear.js';
 import { createCardSession } from './auth/session.js';
 import { createAuthUI } from './auth/login.js';
+import { createAdminPanel } from './auth/admin.js';
 
 const app = document.querySelector('#app');
 const loading = document.querySelector('#loading');
@@ -164,15 +165,6 @@ function init() {
     root: app,
     onOpen: () => showHint('正在查看全部贺卡', false),
     onClose: () => { needsRender = true; showHint(); },
-    onDelete: async (cardId) => {
-      try {
-        await cardSession.deleteCard(cardId);
-        showHint('贺卡已撤下', false);
-      } catch (error) {
-        showHint(error.message || '撤卡失败，请重试', false);
-        throw error;
-      }
-    },
   });
   const syncCards = (cards) => {
     kiosk.setCards(cards);
@@ -182,15 +174,15 @@ function init() {
   syncCards([]);
   let sceneReady = false;
   let authenticated = false;
-  let adminAccess = false;
   let pendingSync = null;
   let sessionSequence = 0;
   let authUI;
   let cardSession;
+  let adminPanel;
   function syncEntrance() {
     const ready = sceneReady && authenticated;
     cardComposer.trigger.classList.toggle('is-ready', ready);
-    cardLibrary.trigger.classList.toggle('is-ready', ready && (adminAccess || kiosk.isUnlocked()));
+    cardLibrary.trigger.classList.toggle('is-ready', ready && kiosk.isUnlocked());
   }
   const cancelUnlock = kiosk.isUnlocked() ? () => {} : scheduleNewYearUnlock(() => {
     fireworks.start();
@@ -262,9 +254,7 @@ function init() {
     cardComposer.reset();
     cardComposer.setUsername(current.user.name);
     authenticated = true;
-    adminAccess = Boolean(current.isAdmin);
-    cardLibrary.setAdmin(adminAccess);
-    if (adminAccess) kiosk.unlock();
+    adminPanel?.setSession(current);
     needsRender = true;
     syncEntrance();
   }
@@ -272,8 +262,7 @@ function init() {
   function leaveSession() {
     sessionSequence += 1;
     authenticated = false;
-    adminAccess = false;
-    cardLibrary.setAdmin(false);
+    adminPanel?.setSession(null);
     if (!previewUnlocked && Date.now() < NEW_YEAR_AT) kiosk.lock();
     pendingSync = null;
     cardComposer.reset();
@@ -301,6 +290,18 @@ function init() {
     },
   });
 
+  adminPanel = createAdminPanel({
+    root: app,
+    session: cardSession,
+    onSession: (current) => {
+      authUI?.setSession(current);
+      cardComposer.setUsername(current.user.name);
+      needsRender = true;
+    },
+    onOpen: () => showHint('正在管理邮局', false),
+    onClose: () => { needsRender = true; showHint(); },
+  });
+
   authUI = createAuthUI({
     root: app,
     onLogin: async (details) => {
@@ -318,9 +319,16 @@ function init() {
       return current;
     },
     onUpdatePassword: (details) => cardSession.updatePassword(details),
-    onSwitchGroup: (groupId) => cardSession.switchGroup(groupId),
-    onJoinGroup: (inviteCode) => cardSession.joinGroup(inviteCode),
-    onCreateGroup: (name) => cardSession.createGroup(name),
+    onSwitchGroup: async (groupId) => {
+      const next = await cardSession.switchGroup(groupId);
+      adminPanel?.setSession(next);
+      return next;
+    },
+    onJoinGroup: async (inviteCode) => {
+      const next = await cardSession.joinGroup(inviteCode);
+      adminPanel?.setSession(next);
+      return next;
+    },
     onSetupTotp: (currentPassword) => cardSession.setupTotp(currentPassword),
     onEnableTotp: (code) => cardSession.enableTotp(code),
     onDisableTotp: (details) => cardSession.disableTotp(details),
@@ -370,7 +378,7 @@ function init() {
 
   function activate(entry) {
     if (!entry || kiosk.isDelivering()) return;
-    if (entry.id === 'kiosk-shutter' && (adminAccess || kiosk.isUnlocked())) {
+    if (entry.id === 'kiosk-shutter' && kiosk.isUnlocked()) {
       cardLibrary.open();
       announcement.textContent = '正在打开新年贺卡墙';
       return;
@@ -531,7 +539,7 @@ function init() {
     const rawDelta = clock.getDelta();
     const delta = Math.min(rawDelta, 0.05);
     const animated = !reducedMotion || !sceneReady || kiosk.isDelivering() || modules.some((module) => module.isAnimating?.());
-    if (!document.hidden && !cardLibrary.isOpen && (animated || needsRender)) {
+    if (!document.hidden && !cardLibrary.isOpen && !adminPanel?.isOpen && (animated || needsRender)) {
       needsRender = false;
       elapsed += delta;
       updateCamera(delta);
@@ -580,6 +588,7 @@ function init() {
     cancelUnlock();
     resizeObserver.disconnect();
     cardSession.destroy();
+    adminPanel.destroy();
     authUI.destroy();
     cardLibrary.destroy();
     cardComposer.destroy();

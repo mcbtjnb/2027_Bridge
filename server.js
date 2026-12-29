@@ -233,6 +233,17 @@ function validateNewPassword(value) {
   }
 }
 
+function validateId(value, label, maxLength = 64) {
+  if (typeof value !== 'string' || !value || value.length > maxLength) throw badInput(`${label}格式不正确`);
+  return value;
+}
+
+function requireRemainingAdmin(state, user) {
+  if (user.role === 'admin' && state.users.filter((item) => item.role === 'admin').length <= 1) {
+    throw new HttpError(409, 'LAST_ADMIN_REQUIRED', '不能移除最后一个管理员');
+  }
+}
+
 function validateRegistrationInput(value) {
   const displayName = validateDisplayName(value);
   validateNewPassword(value);
@@ -282,7 +293,7 @@ function validateCardDraft(value) {
   };
 }
 
-function publicCard(card, state, viewer) {
+function publicCard(card, state, includeAuthorUser = false) {
   const result = {
     id: card.id,
     createdAt: card.createdAt,
@@ -294,12 +305,12 @@ function publicCard(card, state, viewer) {
     paper: { ...card.paper },
   };
   const author = card.authorAccount || state?.users.find((user) => user.id === card.userId);
-  if (viewer?.role === 'admin' && author) result.authorUser = { id: author.id, name: author.name };
+  if (includeAuthorUser && author) result.authorUser = { id: author.id, name: author.name };
   return result;
 }
 
-function groupCards(state, groupId, viewer) {
-  return state.cards.filter((card) => card.groupId === groupId).map((card) => publicCard(card, state, viewer));
+function groupCards(state, groupId) {
+  return state.cards.filter((card) => card.groupId === groupId).map((card) => publicCard(card, state));
 }
 
 function capGroupCards(cards, groupId) {
@@ -572,6 +583,38 @@ function rotateInvite(user, users, invitations, now = Date.now(), groupId = user
   invite.expiresAt = now + INVITE_TTL_MS;
 }
 
+function migrateDefaultGroup(user, groupId, users, invitations, now = Date.now()) {
+  const previousGroupId = user.groupId;
+  if (previousGroupId === groupId) return;
+  const invite = (user.groupInvites || []).find((item) => item.groupId === groupId);
+  user.groupInvites = (user.groupInvites || []).filter((item) => item.groupId !== previousGroupId && item.groupId !== groupId);
+  user.groupId = groupId;
+  user.inviteCode = invite?.code || generateInviteCode(users, invitations);
+  user.inviteCreatedAt = invite?.createdAt || now;
+  user.inviteExpiresAt = invite?.expiresAt || now + INVITE_TTL_MS;
+}
+
+function detachUserCards(draft, user, groupId) {
+  for (const card of draft.cards) {
+    if (card.userId !== user.id || (groupId !== undefined && card.groupId !== groupId)) continue;
+    if (!card.authorAccount) card.authorAccount = { id: user.id, name: user.name };
+    delete card.userId;
+    delete card.clientId;
+  }
+  draft.idempotency = draft.idempotency.filter((record) =>
+    record.userId !== user.id || (groupId !== undefined && record.groupId !== groupId));
+}
+
+function adminGroupSummary(state, group) {
+  return {
+    id: group.id,
+    name: group.name,
+    createdAt: group.createdAt,
+    memberCount: state.users.filter((user) => hasGroupAccess(user, group.id)).length,
+    cardCount: state.cards.filter((card) => card.groupId === group.id).length,
+  };
+}
+
 function sessionPayload(state, userId, groupId) {
   const user = state.users.find((item) => item.id === userId);
   const group = state.groups.find((item) => item.id === groupId);
@@ -584,7 +627,7 @@ function sessionPayload(state, userId, groupId) {
     totpEnabled: Boolean(user.totp),
     isAdmin: user.role === 'admin',
     groups: availableGroups(state, user),
-    cards: groupCards(state, groupId, user),
+    cards: groupCards(state, groupId),
   };
 }
 
@@ -915,9 +958,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
     if (!clients) return;
     for (const client of [...clients]) {
       const identity = currentIdentity(store.state, client.tokenHash);
-      const publicData = publicCard(card, store.state, identity?.user);
+      const publicData = publicCard(card, store.state);
       if (writeSse(client, `event: card\ndata: ${JSON.stringify({ card: publicData })}\n\n`)) {
-        client.snapshot = JSON.stringify(groupCards(store.state, groupId, identity?.user));
+        client.snapshot = JSON.stringify(groupCards(store.state, groupId));
       }
     }
   };
@@ -928,7 +971,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
     for (const client of [...clients]) {
       const identity = currentIdentity(store.state, client.tokenHash);
       if (writeSse(client, `event: cardDeleted\ndata: ${JSON.stringify({ cardId })}\n\n`)) {
-        client.snapshot = JSON.stringify(groupCards(store.state, groupId, identity?.user));
+        client.snapshot = JSON.stringify(groupCards(store.state, groupId));
       }
     }
   };
@@ -942,7 +985,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
       reconcileSse();
       for (const client of [...sseClients]) {
         const identity = currentIdentity(store.state, client.tokenHash);
-        const cards = groupCards(store.state, client.groupId, identity?.user);
+        const cards = groupCards(store.state, client.groupId);
         const snapshot = JSON.stringify(cards);
         if (snapshot !== client.snapshot && writeSse(client,
           `event: cards\ndata: ${JSON.stringify({ groupId: client.groupId, cards })}\n\n`)) {
@@ -1034,6 +1077,11 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
           return;
         }
         await store.refresh?.();
+        let adminAuth = null;
+        if (pathname === '/api/admin' || pathname.startsWith('/api/admin/')) {
+          adminAuth = await authenticate(req, store);
+          requireAdmin(adminAuth.user);
+        }
         switch (pathname) {
           case '/api/health': {
             if (req.method !== 'GET') throw methodNotAllowed(['GET']);
@@ -1304,31 +1352,315 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
           }
 
           case '/api/admin/groups': {
-            req.auditEvent = 'group_create';
-            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
-            const auth = await authenticate(req, store);
-            requireAdmin(auth.user);
-            consumeWrite(req, auth.tokenHash, 'group_create', 10);
+            req.auditEvent = req.method === 'POST' ? 'group_create' : `admin_group_${req.method.toLowerCase()}`;
+            if (!['GET', 'POST', 'PATCH', 'DELETE'].includes(req.method)) {
+              throw methodNotAllowed(['GET', 'POST', 'PATCH', 'DELETE']);
+            }
+            const auth = adminAuth;
+            if (req.method === 'GET') {
+              sendJson(res, 200, { groups: store.state.groups.map((group) => adminGroupSummary(store.state, group)) });
+              return;
+            }
+            consumeWrite(req, auth.tokenHash, `admin_groups_${req.method.toLowerCase()}`, 10);
             const input = await readJson(req, context);
-            const name = isObject(input) && typeof input.name === 'string' ? input.name.trim() : '';
-            if (!isValidGroupName(name)) throw badInput('分组名称须为 1–32 字，且不能包含控制符或隐藏字符');
-            const normalizedName = normalizeName(name);
-            const groupId = await mutate(context, (draft) => {
+            if (req.method === 'POST') {
+              const name = isObject(input) && typeof input.name === 'string' ? input.name.trim() : '';
+              if (!isValidGroupName(name)) throw badInput('分组名称须为 1–32 字，且不能包含控制符或隐藏字符');
+              const normalizedName = normalizeName(name);
+              const groupId = await mutate(context, (draft) => {
+                const { user, session } = assertDraftAuth(draft, auth);
+                requireAdmin(user);
+                if (draft.groups.some((group) => group.normalizedName === normalizedName)) {
+                  throw new HttpError(409, 'GROUP_NAME_TAKEN', '分组名称已存在');
+                }
+                const now = Date.now();
+                const group = { id: randomUUID(), name, normalizedName, createdAt: now };
+                draft.groups.push(group);
+                user.memberships = [...new Set([...membershipIds(user), group.id])];
+                ensureGroupInvite(user, draft.users, draft.invitations, group.id, now);
+                session.groupId = group.id;
+                return group.id;
+              });
+              securityLog('group_create', 'success', req);
+              sendJson(res, 201, sessionPayload(store.state, auth.user.id, groupId));
+              return;
+            }
+            if (!isObject(input)) throw badInput();
+            const groupId = validateId(input.groupId, '分组 ID');
+            if (req.method === 'PATCH') {
+              const name = typeof input.name === 'string' ? input.name.trim() : '';
+              if (!isValidGroupName(name)) throw badInput('分组名称须为 1–32 字，且不能包含控制符或隐藏字符');
+              const normalizedName = normalizeName(name);
+              const result = await mutate(context, (draft) => {
+                const { user } = assertDraftAuth(draft, auth);
+                requireAdmin(user);
+                const group = draft.groups.find((item) => item.id === groupId);
+                if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+                if (draft.groups.some((item) => item.id !== groupId && item.normalizedName === normalizedName)) {
+                  throw new HttpError(409, 'GROUP_NAME_TAKEN', '分组名称已存在');
+                }
+                group.name = name;
+                group.normalizedName = normalizedName;
+                return { id: group.id, name: group.name, createdAt: group.createdAt };
+              });
+              securityLog('admin_group_patch', 'success', req);
+              sendJson(res, 200, { renamed: true, group: result });
+              return;
+            }
+            if (typeof input.confirmName !== 'string' || !input.confirmName || input.confirmName.length > 32) {
+              throw badInput('分组确认名称格式不正确');
+            }
+            await mutate(context, (draft) => {
               const { user, session } = assertDraftAuth(draft, auth);
               requireAdmin(user);
-              if (draft.groups.some((group) => group.normalizedName === normalizedName)) {
-                throw new HttpError(409, 'GROUP_NAME_TAKEN', '分组名称已存在');
+              const group = draft.groups.find((item) => item.id === groupId);
+              if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              if (group.name !== input.confirmName) {
+                throw new HttpError(409, 'GROUP_CONFIRMATION_MISMATCH', '确认名称与分组名称不一致');
+              }
+              if (draft.groups.length <= 1) {
+                throw new HttpError(409, 'LAST_GROUP_REQUIRED', '不能删除最后一个分组');
+              }
+              if (draft.users.some((item) => hasGroupAccess(item, groupId) && membershipIds(item).length === 1)) {
+                throw new HttpError(409, 'GROUP_HAS_SINGLE_MEMBERS', '仍有用户只属于此分组，请先删除或转移这些账号');
               }
               const now = Date.now();
-              const group = { id: randomUUID(), name, normalizedName, createdAt: now };
-              draft.groups.push(group);
-              user.memberships = [...new Set([...membershipIds(user), group.id])];
-              ensureGroupInvite(user, draft.users, draft.invitations, group.id, now);
-              session.groupId = group.id;
-              return group.id;
+              for (const member of draft.users) {
+                if (hasGroupAccess(member, groupId)) {
+                  member.memberships = membershipIds(member).filter((id) => id !== groupId);
+                  if (member.groupId === groupId) {
+                    migrateDefaultGroup(member, member.memberships[0], draft.users, draft.invitations, now);
+                  }
+                }
+                member.groupInvites = (member.groupInvites || []).filter((invite) => invite.groupId !== groupId);
+              }
+              draft.groups = draft.groups.filter((item) => item.id !== groupId);
+              draft.cards = draft.cards.filter((card) => card.groupId !== groupId);
+              draft.idempotency = draft.idempotency.filter((record) => record.groupId !== groupId);
+              draft.invitations = draft.invitations.filter((invitation) => invitation.groupId !== groupId);
+              if (session.groupId === groupId) session.groupId = user.memberships[0];
+              draft.sessions = draft.sessions.filter((item) => item.groupId !== groupId || item.tokenHash === auth.tokenHash);
+              return null;
             });
-            securityLog('group_create', 'success', req);
-            sendJson(res, 201, sessionPayload(store.state, auth.user.id, groupId));
+            securityLog('admin_group_delete', 'success', req);
+            sendJson(res, 200, { deleted: true, groupId });
+            return;
+          }
+
+          case '/api/admin/group': {
+            req.auditEvent = 'admin_group_read';
+            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+            const query = new URL(req.url, 'http://localhost').searchParams;
+            if ([...query.keys()].some((key) => key !== 'groupId') || query.getAll('groupId').length !== 1) {
+              throw badInput('请求必须包含且仅包含一个 groupId 参数');
+            }
+            const groupId = validateId(query.get('groupId'), '分组 ID');
+            const group = store.state.groups.find((item) => item.id === groupId);
+            if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+            const members = store.state.users.filter((user) => hasGroupAccess(user, groupId)).map((user) => ({
+              id: user.id,
+              name: user.name,
+              createdAt: user.createdAt,
+              isAdmin: user.role === 'admin',
+              totpEnabled: Boolean(user.totp),
+              defaultGroupId: user.groupId,
+              membershipCount: membershipIds(user).length,
+            }));
+            const cards = store.state.cards.filter((card) => card.groupId === groupId)
+              .map((card) => publicCard(card, store.state, true));
+            const invitations = store.state.invitations.filter((invitation) => invitation.groupId === groupId)
+              .map((invitation) => ({
+                id: invitation.id,
+                inviterName: invitation.inviterName,
+                inviteeName: invitation.inviteeName,
+                usedAt: invitation.usedAt,
+              }));
+            securityLog('admin_group_read', 'success', req);
+            sendJson(res, 200, {
+              group: { id: group.id, name: group.name, createdAt: group.createdAt },
+              members,
+              cards,
+              invitations,
+            });
+            return;
+          }
+
+          case '/api/admin/members': {
+            req.auditEvent = req.method === 'PATCH' ? 'admin_member_role_update' : 'admin_member_remove';
+            if (!['PATCH', 'DELETE'].includes(req.method)) throw methodNotAllowed(['PATCH', 'DELETE']);
+            const auth = adminAuth;
+            consumeWrite(req, auth.tokenHash, `admin_members_${req.method.toLowerCase()}`, 20);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            const userId = validateId(input.userId, '用户 ID');
+            const groupId = validateId(input.groupId, '分组 ID');
+            if (req.method === 'PATCH') {
+              if (!['admin', 'member'].includes(input.role)) throw badInput('角色仅支持 admin 或 member');
+              await mutate(context, (draft) => {
+                const { user } = assertDraftAuth(draft, auth);
+                requireAdmin(user);
+                if (userId === user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '不能修改自己的管理员角色');
+                const target = draft.users.find((item) => item.id === userId);
+                if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+                if (!draft.groups.some((group) => group.id === groupId)) {
+                  throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+                }
+                if (!hasGroupAccess(target, groupId)) {
+                  throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
+                }
+                if (input.role === 'member') requireRemainingAdmin(draft, target);
+                target.role = input.role;
+                return null;
+              });
+              securityLog('admin_member_role_update', 'success', req);
+              sendJson(res, 200, { updated: true, userId, groupId, role: input.role });
+              return;
+            }
+            await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              requireAdmin(user);
+              if (userId === user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '不能从分组中移除自己');
+              const target = draft.users.find((item) => item.id === userId);
+              if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+              if (!draft.groups.some((group) => group.id === groupId)) {
+                throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              }
+              if (!hasGroupAccess(target, groupId)) {
+                throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
+              }
+              if (membershipIds(target).length <= 1) {
+                throw new HttpError(409, 'ONLY_GROUP_REQUIRED', '不能移除用户唯一所属的分组');
+              }
+              detachUserCards(draft, target, groupId);
+              draft.invitations = draft.invitations.filter((invitation) => invitation.groupId !== groupId ||
+                (invitation.inviterId !== userId && invitation.inviteeId !== userId));
+              target.memberships = membershipIds(target).filter((id) => id !== groupId);
+              if (target.groupId === groupId) {
+                migrateDefaultGroup(target, target.memberships[0], draft.users, draft.invitations);
+              } else {
+                target.groupInvites = (target.groupInvites || []).filter((invite) => invite.groupId !== groupId);
+              }
+              draft.sessions = draft.sessions.filter((session) => session.userId !== userId || session.groupId !== groupId);
+              return null;
+            });
+            securityLog('admin_member_remove', 'success', req);
+            sendJson(res, 200, { removed: true });
+            return;
+          }
+
+          case '/api/admin/users/password': {
+            req.auditEvent = 'admin_password_reset';
+            if (req.method !== 'PUT') throw methodNotAllowed(['PUT']);
+            const auth = adminAuth;
+            consumeWrite(req, auth.tokenHash, 'admin_password_reset', 10);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            const userId = validateId(input.userId, '用户 ID');
+            if (userId === auth.user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '请在个人中心修改自己的密码');
+            validateNewPassword(input);
+            const credentials = await scrypt(context, () => hashPassword(input.password));
+            await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              requireAdmin(user);
+              if (userId === user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '请在个人中心修改自己的密码');
+              const target = draft.users.find((item) => item.id === userId);
+              if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+              target.salt = credentials.salt;
+              target.keyHash = credentials.keyHash;
+              if (credentials.kdf) target.kdf = credentials.kdf;
+              delete target.totp;
+              delete target.totpPending;
+              draft.sessions = draft.sessions.filter((session) => session.userId !== userId);
+              return null;
+            });
+            securityLog('admin_password_reset', 'success', req);
+            sendJson(res, 200, { reset: true });
+            return;
+          }
+
+          case '/api/admin/users': {
+            req.auditEvent = 'admin_user_delete';
+            if (req.method !== 'DELETE') throw methodNotAllowed(['DELETE']);
+            const auth = adminAuth;
+            consumeWrite(req, auth.tokenHash, 'admin_user_delete', 10);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            const userId = validateId(input.userId, '用户 ID');
+            if (userId === auth.user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '不能删除自己的账号');
+            if (typeof input.confirmName !== 'string' || !input.confirmName || input.confirmName.length > 20) {
+              throw badInput('用户确认名称格式不正确');
+            }
+            await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              requireAdmin(user);
+              if (userId === user.id) throw new HttpError(400, 'ADMIN_SELF_OPERATION', '不能删除自己的账号');
+              const target = draft.users.find((item) => item.id === userId);
+              if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+              if (target.name !== input.confirmName) {
+                throw new HttpError(409, 'USER_CONFIRMATION_MISMATCH', '确认名称与用户名称不一致');
+              }
+              requireRemainingAdmin(draft, target);
+              detachUserCards(draft, target);
+              draft.sessions = draft.sessions.filter((session) => session.userId !== userId);
+              draft.users = draft.users.filter((item) => item.id !== userId);
+              return null;
+            });
+            securityLog('admin_user_delete', 'success', req);
+            sendJson(res, 200, { deleted: true });
+            return;
+          }
+
+          case '/api/admin/invites': {
+            req.auditEvent = 'admin_invite_rotate';
+            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
+            const auth = adminAuth;
+            consumeWrite(req, auth.tokenHash, 'admin_invite_rotate', 20);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            const userId = validateId(input.userId, '用户 ID');
+            const groupId = validateId(input.groupId, '分组 ID');
+            const result = await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              requireAdmin(user);
+              const target = draft.users.find((item) => item.id === userId);
+              if (!target) throw new HttpError(404, 'USER_NOT_FOUND', '用户不存在');
+              if (!draft.groups.some((group) => group.id === groupId)) {
+                throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              }
+              if (!hasGroupAccess(target, groupId)) {
+                throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
+              }
+              const now = Date.now();
+              rotateInvite(target, draft.users, draft.invitations, now, groupId);
+              const invite = inviteDetails(target, groupId);
+              return { inviteCode: formatInviteCode(invite.code), inviteExpiresAt: invite.expiresAt };
+            });
+            securityLog('admin_invite_rotate', 'success', req);
+            sendJson(res, 200, result);
+            return;
+          }
+
+          case '/api/admin/cards': {
+            req.auditEvent = 'card_delete';
+            if (req.method !== 'DELETE') throw methodNotAllowed(['DELETE']);
+            const auth = adminAuth;
+            consumeWrite(req, auth.tokenHash, 'card_delete', 20);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            const cardId = validateId(input.cardId, '贺卡 ID', 128);
+            const groupId = validateId(input.groupId, '分组 ID');
+            await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              requireAdmin(user);
+              const card = draft.cards.find((item) => item.id === cardId && item.groupId === groupId);
+              if (!card) throw new HttpError(404, 'CARD_NOT_FOUND', '贺卡不存在或已被撤下');
+              draft.cards = draft.cards.filter((item) => item.id !== cardId);
+              draft.idempotency = draft.idempotency.filter((record) => record.card.id !== cardId);
+              return null;
+            });
+            securityLog('card_delete', 'success', req);
+            sendJson(res, 200, { deleted: true, cardId, groupId });
+            broadcastCardDeletion(groupId, cardId);
             return;
           }
 
@@ -1476,30 +1808,10 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
 
           case '/api/cards': {
             req.auditEvent = req.method === 'POST' ? 'card_create' : 'cards_read';
-            if (!['GET', 'POST', 'DELETE'].includes(req.method)) throw methodNotAllowed(['GET', 'POST', 'DELETE']);
+            if (!['GET', 'POST'].includes(req.method)) throw methodNotAllowed(['GET', 'POST']);
             const auth = await authenticate(req, store);
-            if (req.method === 'DELETE') {
-              requireAdmin(auth.user);
-              consumeWrite(req, auth.tokenHash, 'card_delete', 20);
-              const input = await readJson(req, context);
-              if (!isObject(input) || typeof input.cardId !== 'string' || !input.cardId || input.cardId.length > 128) {
-                throw badInput('贺卡 ID 格式不正确');
-              }
-              const cardId = await mutate(context, (draft) => {
-                assertDraftAuth(draft, auth);
-                const card = draft.cards.find((item) => item.id === input.cardId && item.groupId === auth.group.id);
-                if (!card) throw new HttpError(404, 'CARD_NOT_FOUND', '贺卡不存在或已被撤下');
-                draft.cards = draft.cards.filter((item) => item.id !== card.id);
-                draft.idempotency = draft.idempotency.filter((record) => record.card.id !== card.id);
-                return card.id;
-              });
-              securityLog('card_delete', 'success', req);
-              sendJson(res, 200, { deleted: true, cardId });
-              broadcastCardDeletion(auth.group.id, cardId);
-              return;
-            }
             if (req.method === 'GET') {
-              sendJson(res, 200, { cards: groupCards(store.state, auth.group.id, auth.user) });
+              sendJson(res, 200, { cards: groupCards(store.state, auth.group.id) });
               return;
             }
             consumeWrite(req, auth.tokenHash, 'card_create', 30);
@@ -1545,7 +1857,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                     throw new HttpError(409, 'IDEMPOTENCY_CONFLICT', '相同 clientId 不能用于不同的贺卡内容');
                   }
                   if (!existing.requestHash) existing.requestHash = requestHash;
-                  return { card: publicCard(existing.card, draft, auth.user), created: false };
+                  return { card: publicCard(existing.card, draft), created: false };
                 }
               }
               const cardFields = {
@@ -1564,7 +1876,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 ...(!cardFields.anonymous ? { authorName: input.authorName } : {}),
                 ...(clientId !== undefined ? { userId, clientId } : {}),
               };
-              const card = publicCard(newCard, draft, auth.user);
+              const card = publicCard(newCard, draft);
               draft.cards = capGroupCards([newCard, ...draft.cards], groupId);
               if (clientId !== undefined) {
                 draft.idempotency.push({
@@ -1619,7 +1931,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             res.on('close', client.cleanup);
             res.on('error', client.cleanup);
             securityLog('sse_connect', 'success', req);
-            const initialCards = groupCards(store.state, auth.group.id, auth.user);
+            const initialCards = groupCards(store.state, auth.group.id);
             client.snapshot = JSON.stringify(initialCards);
             if (!writeSse(client, 'retry: 2500\n\n') || !writeSse(client,
               `event: ready\ndata: ${JSON.stringify({ groupId: auth.group.id, cards: initialCards })}\n\n`)) return;

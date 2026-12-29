@@ -13,7 +13,6 @@ export function createProfileCenter({
   onUpdatePassword,
   onSwitchGroup = async () => { throw new Error('分组切换暂不可用'); },
   onJoinGroup = async () => { throw new Error('加入分组暂不可用'); },
-  onCreateGroup = async () => { throw new Error('创建分组暂不可用'); },
   onSetupTotp = async () => { throw new Error('动态验证暂不可用'); },
   onEnableTotp = async () => { throw new Error('动态验证暂不可用'); },
   onDisableTotp = async () => { throw new Error('动态验证暂不可用'); },
@@ -50,12 +49,6 @@ export function createProfileCenter({
           <label>新分组邀请码<input name="inviteCode" type="text" required maxlength="14" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></label>
           <button class="auth-profile-action" type="submit">加入并进入新分组</button>
           <p class="auth-profile-help">加入时会使用邀请人提供的一次性邀请码，旧分组仍然保留。</p>
-          <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
-        </form>
-        <form class="auth-profile-form" data-group-create-form novalidate hidden>
-          <label>新分组名称<input name="name" type="text" required maxlength="32" autocomplete="off" placeholder="输入 1–32 字的分组名称"></label>
-          <button class="auth-profile-action" type="submit">创建并进入新分组</button>
-          <p class="auth-profile-help">仅管理员可创建分组。创建后你会自动加入并进入该分组。</p>
           <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
         </form>
       </div>
@@ -140,7 +133,6 @@ export function createProfileCenter({
   const passwordForm = aside.querySelector('[data-profile-panel="password"]');
   const groupSwitchForm = aside.querySelector('[data-group-switch-form]');
   const groupJoinForm = aside.querySelector('[data-group-join-form]');
-  const groupCreateForm = aside.querySelector('[data-group-create-form]');
   let groupSignature = '';
   const totpStartForm = aside.querySelector('[data-totp-start-form]');
   const totpEnableForm = aside.querySelector('[data-totp-enable-form]');
@@ -180,7 +172,6 @@ export function createProfileCenter({
       }));
     }
     groupSwitchForm.elements.groupId.value = current?.group.id || '';
-    groupCreateForm.hidden = !current?.isAdmin;
   }
 
   function renderTotp() {
@@ -447,24 +438,6 @@ export function createProfileCenter({
       setStatus(groupJoinForm, `已加入并进入「${next.group.name}」。`, 'success');
     });
   }, { signal });
-  groupCreateForm.addEventListener('submit', (event) => {
-    event.preventDefault();
-    const name = groupCreateForm.elements.name.value.trim();
-    if (!name) {
-      setStatus(groupCreateForm, '请输入新分组名称。');
-      focus(groupCreateForm.elements.name);
-      return;
-    }
-    runForm(groupCreateForm, async (sequence) => {
-      const next = await onCreateGroup(name);
-      if (sequence !== uiSequence) return;
-      groupCreateForm.reset();
-      setSession(next);
-      setStatus(groupCreateForm, `已创建并进入「${next.group.name}」。`, 'success');
-    });
-  }, { signal });
-  groupCreateForm.addEventListener('input', () => setStatus(groupCreateForm), { signal });
-
   groupJoinForm.elements.inviteCode.addEventListener('input', (event) => {
     event.target.value = formatInviteInput(event.target.value);
     setStatus(groupJoinForm);
@@ -607,7 +580,7 @@ export function createProfileCenter({
     closeMenu();
     aside.hidden = true;
     aside.querySelectorAll('[data-session-group], [data-session-name], [data-session-menu-name], [data-session-menu-group]').forEach((node) => { node.textContent = ''; });
-    [nameForm, passwordForm, inviteForm, groupSwitchForm, groupJoinForm, groupCreateForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
+    [nameForm, passwordForm, inviteForm, groupSwitchForm, groupJoinForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
       form.reset();
       form.setAttribute('aria-busy', 'false');
       form.querySelectorAll('input, button').forEach((control) => { control.disabled = false; });

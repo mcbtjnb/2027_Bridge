@@ -334,7 +334,6 @@ function checkCards(cards, groupIds, usersById) {
 function checkInvitations(invitations, groupIds, usersById) {
   const ids = new Set();
   const codeHashes = new Set();
-  const inviteeIds = new Set();
   for (const item of invitations) {
     if (!isObject(item) || typeof item.id !== 'string' || !item.id ||
         typeof item.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(item.codeHash) ||
@@ -342,7 +341,7 @@ function checkInvitations(invitations, groupIds, usersById) {
         typeof item.inviteeId !== 'string' || !item.inviteeId || item.inviterId === item.inviteeId ||
         !isValidDisplayName(item.inviterName) || !isValidDisplayName(item.inviteeName) ||
         typeof item.groupId !== 'string' || !groupIds.has(item.groupId) ||
-        !isValidTimestamp(item.usedAt) || ids.has(item.id) || codeHashes.has(item.codeHash) || inviteeIds.has(item.inviteeId)) {
+        !isValidTimestamp(item.usedAt) || ids.has(item.id) || codeHashes.has(item.codeHash)) {
       throw new Error('存在格式错误、时间戳无效或重复的邀请记录');
     }
     for (const [id, groupId] of [[item.inviterId, item.groupId], [item.inviteeId, item.groupId]]) {
@@ -351,7 +350,6 @@ function checkInvitations(invitations, groupIds, usersById) {
     }
     ids.add(item.id);
     codeHashes.add(item.codeHash);
-    inviteeIds.add(item.inviteeId);
   }
   return codeHashes;
 }

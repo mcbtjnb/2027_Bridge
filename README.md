@@ -9,7 +9,7 @@
 - 多分组身份：同一用户可加入多个分组，登录时选择分组，个人中心可加入或切换分组。
 - 邀请注册：新用户凭单次邀请码加入邀请人所在分组，注册后返回登录页；普通用户不能创建分组。
 - 个人中心：查看和复制邀请码、修改用户名、修改密码、启用 TOTP。
-- 管理员能力：零点前查看贺卡、撤下贺卡、查看匿名及非匿名贺卡的真实投稿账号。
+- 独立管理后台：仅管理员可见入口，管理全部分组、成员角色与密码、邀请码、邀请记录及贺卡；普通接口不返回真实投稿账号。
 - 同组共享：贺卡保存在服务端，所有组员看到相同记录。
 - 实时同步：同组新贺卡通过 SSE 推送，断线后自动重连。
 - 贺卡编辑：收件人、主题、正文、独立署名、匿名选项、五种纸色和三种花纹。
@@ -158,7 +158,7 @@ npm run migrate:mysql
 npm run admin:fc -- create-user
 ```
 
-默认创建用户 `管理员` 和分组 `管理员的小组`，返回一次随机初始密码及邀请码，随后删除管理函数。初始密码只用于首次登录，登录后应立即修改。应用内没有超级管理员角色；账号可邀请成员，成员管理仍由管理命令完成。
+默认创建用户 `管理员` 和分组 `管理员的小组`，返回一次随机初始密码及邀请码，随后删除管理函数。初始密码只用于首次登录，登录后应立即修改。初始账号需要由管理命令授予管理员角色；管理员在独立后台管理分组、成员、邀请码和贺卡，普通账号仍只使用个人中心。
 
 当前短期方案计划在 **2027-01-26 00:00（北京时间）** 后停用：RDS 不续费，另行删除 `bridge-post-2027` 函数；RDS 到期本身不会删除 FC 函数。到期清理命令：
 
@@ -223,7 +223,7 @@ localStorage 按源隔离。`localhost` 与 `127.0.0.1`、不同端口和不同�
 
 - 用户的 `groupId` 是默认分组，`memberships` 保存全部分组关系；每个会话通过 `session.groupId` 独立选择当前分组，切换不会影响其他会话，也不会合并不同分组的贺卡。
 - 登录时多分组用户先验证密码，再选择分组；启用 TOTP 的用户还需完成动态码验证。
-- 个人中心“我的分组”可切换当前分组，或使用另一个分组的邀请码加入并切换。加入成功会消耗并轮换邀请码；已是成员时返回 `GROUP_ALREADY_JOINED`，不会消耗邀请码。管理员还可直接创建新分组，创建后自动加入并进入该分组。
+- 个人中心“我的分组”可切换当前分组，或使用另一个分组的邀请码加入并切换。加入成功会消耗并轮换邀请码；已是成员时返回 `GROUP_ALREADY_JOINED`，不会消耗邀请码。管理员在独立后台创建新分组，创建后自动加入并进入该分组。
 - 默认分组沿用原邀请码字段，新建或后加入的分组各自拥有独立邀请码。个人中心展示的是当前分组的邀请码，注册和加入时会按邀请码绑定到正确分组，避免误邀请到默认分组。
 - 管理员由无公网触发器的管理命令授予，默认授予用户 `管理员`：
 
@@ -231,7 +231,10 @@ localStorage 按源隔离。`localhost` 与 `127.0.0.1`、不同端口和不同�
   npm run admin:fc -- grant-admin
   ```
 
-- 管理员登录后可在零点前打开完整贺卡墙，撤下当前分组的贺卡，并查看真实投稿账号。匿名卡对普通成员仍只显示“匿名”，不会暴露真实作者。
+- 管理员登录后通过独立的“管理后台”按钮进入管理面板；普通个人中心不显示管理功能，普通贺卡墙仍按新年时间开放。
+- 管理后台可查看全部分组及成员，创建、改名和删除分组，授予或撤销管理员，重置成员密码、轮换指定分组邀请码、移出成员或删除账号，并查看邀请历史。
+- 分组或账号删除、成员移出、管理员角色变更均有后端校验和危险操作确认；不能删除最后一个分组、最后一个管理员或通过自己的管理入口执行高风险自助操作。只属于待删分组的用户须先处理，避免产生无组账号。
+- 管理员可不受零点开放限制，在后台查看贺卡、查看真实投稿账号并撤卡。匿名卡对普通成员仍只显示“匿名”，普通会话、贺卡及 SSE 接口均不返回真实作者。
 - 新贺卡保存不可变的作者账号快照，即使用户日后被移除，管理员仍可追溯投稿账号。撤卡会同步删除对应幂等记录，并通过 `cardDeleted` SSE 事件及完整快照同步给在线成员。
 
 ### TOTP 双因素验证
@@ -313,7 +316,7 @@ v1 数据迁移到后续版本时，同组成员沿用原 v1 共享密码对应�
 - 非匿名卡保存用户独立填写的署名，登录名只作为默认值，不会被强制写入卡面。
 - 开启匿名后隐藏并禁用署名输入，取消匿名会恢复此前内容；匿名卡对普通成员不包含作者身份，管理员可查看真实投稿账号。
 - 每组最多保留 200 张，最新在前；三维小屋取前 8 张，完整贺卡墙展示全部。
-- 普通成员不能编辑或删除贺卡，管理员可撤下当前分组的贺卡。
+- 普通成员不能编辑或删除贺卡，管理员可在独立后台撤下所管理分组的贺卡。
 - 旧版本保存在 `river-post-cards-v1` 的浏览器本地贺卡不会自动上传到任何分组。
 
 ## 新年开放与场景操作
@@ -366,7 +369,16 @@ Authorization: Bearer <token>
 | `DELETE /api/profile/totp` | 使用 `{currentPassword, code}` 停用 TOTP，code 可为恢复码 | 新 token 与最新会话资料 |
 | `GET /api/cards` | 获取当前分组贺卡 | `{cards}` |
 | `POST /api/cards` | 投递贺卡，支持 `clientId` 幂等 | `201 {card}`；重复键为 `200`，同键异载荷为 `409` |
-| `DELETE /api/cards` | 管理员使用 `{cardId}` 撤下当前分组贺卡 | `{deleted:true, cardId}`；非管理员为 `403` |
+| `GET /api/admin/groups` | 管理员列出全部分组及成员、贺卡数量 | `{groups}` |
+| `PATCH /api/admin/groups` | 使用 `{groupId,name}` 修改分组名称 | `{renamed:true,group}` |
+| `DELETE /api/admin/groups` | 使用 `{groupId,confirmName}` 删除分组 | `{deleted:true,groupId}`；唯一分组及仍有单组成员时拒绝 |
+| `GET /api/admin/group?groupId=...` | 读取指定分组的成员、真实作者贺卡和邀请历史 | `{group,members,cards,invitations}` |
+| `PATCH /api/admin/members` | 使用 `{userId,groupId,role}` 授予或撤销管理员 | `{updated:true}`；不能修改自己，保护最后管理员 |
+| `DELETE /api/admin/members` | 使用 `{userId,groupId}` 将成员移出分组 | `{removed:true}`；不能移除唯一分组 |
+| `PUT /api/admin/users/password` | 使用 `{userId,password,confirmPassword}` 重置成员密码 | `{reset:true}`；清除其会话与 TOTP |
+| `DELETE /api/admin/users` | 使用 `{userId,confirmName}` 删除账号 | `{deleted:true}`；贺卡作者快照保留 |
+| `POST /api/admin/invites` | 使用 `{userId,groupId}` 轮换该成员在指定组的邀请码 | `{inviteCode,inviteExpiresAt}` |
+| `DELETE /api/admin/cards` | 管理员使用 `{cardId,groupId}` 撤下指定分组贺卡 | `{deleted:true,cardId,groupId}`；非管理员为 `403` |
 | `GET /api/events` | 订阅当前分组 SSE | 含初始快照的 `ready`、单卡增量的 `card`、撤卡 `cardDeleted` 事件 |
 | `GET /api/health` | 存活与就绪检查 | 就绪时 `{ok:true}`；静态产物缺失或近期持久化失败时为 `503` |
 
@@ -383,7 +395,6 @@ SSE 使用带有鉴权头的 `fetch` 流读取。连接建立后服务端发送�
   body,
   anonymous,
   authorName,       // 仅非匿名卡存在
-  authorUser,       // 仅管理员可见：真实投稿账号 {id, name}
   paper: {
     color,
     colorName,
@@ -500,6 +511,8 @@ bridge/
 │   │   ├── login.css            # 游戏风格登录、注册面板和响应式样式
 │   │   ├── profile.js           # 个人中心、邀请码、改名和改密
 │   │   ├── profile.css          # 个人中心布局与交互状态
+│   │   ├── admin.js             # 独立管理员后台及操作确认
+│   │   ├── admin.css            # 管理后台布局与移动端样式
 │   │   ├── password.js          # 前端密码规则与邀请码格式化
 │   │   └── session.js           # API、会话恢复、资料更新、SSE 与断线重连
 │   ├── cards/
@@ -533,6 +546,7 @@ bridge/
 | 登录、注册、找回信息页与页面切换 | `src/auth/login.js` |
 | 登录、注册布局与移动端 | `src/auth/login.css` |
 | 个人中心、邀请码、改名和改密 | `src/auth/profile.js`、`src/auth/profile.css` |
+| 分组、成员、邀请码和贺卡管理后台 | `src/auth/admin.js`、`src/auth/admin.css` |
 | 密码规则与邀请码格式化 | `src/auth/password.js` |
 | 会话恢复、资料更新、实时事件、重连 | `src/auth/session.js` |
 | 登录状态和场景入口联动 | `src/main.js` |
@@ -563,6 +577,7 @@ node --check scripts/admin-handler.js
 node --check src/main.js
 node --check src/auth/login.js
 node --check src/auth/profile.js
+node --check src/auth/admin.js
 node --check src/auth/password.js
 node --check src/auth/session.js
 node --check src/cards/composer.js
@@ -585,5 +600,6 @@ npm run build
 10. 启用 TOTP 后旧会话失效；密码正确但未提供动态码不会创建正式会话；错误动态码、重放的动态码和已使用恢复码均被拒绝；停用后恢复普通密码登录。
 11. 同一用户使用两个不同邀请码加入两个分组，登录选组和个人中心切换后只显示当前分组贺卡；非管理员撤卡被拒绝，管理员零点前查看并撤卡成功，匿名卡真实作者仅管理员可见。
 12. 管理员创建新分组后自动成为成员并获得独立邀请码，其他用户可用该码注册到正确分组；非管理员创建分组被拒绝，重复分组名和已轮换邀请码均被拒绝。
+13. 普通用户没有管理后台入口，所有 `/api/admin/*` 请求仍由后端鉴权。管理员可完成分组改名和删除、角色授予与撤销、邀请码轮换、密码重置、成员移出与账号删除、真实作者查看及撤卡；删除当前分组后管理员进入其剩余分组，最后管理员和唯一分组保护有效。
 
 构建时 Three.js 核心分包可能出现超过 500 kB 的 Vite 提示；这是体积提示，不是构建错误。

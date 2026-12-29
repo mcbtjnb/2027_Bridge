@@ -368,6 +368,49 @@ export function createCardSession({
     return next;
   }
 
+  async function listAdminGroups() {
+    return (await request('/api/admin/groups')).data;
+  }
+
+  async function readAdminGroup(groupId) {
+    return (await request(`/api/admin/group?groupId=${encodeURIComponent(groupId)}`)).data;
+  }
+
+  async function renameAdminGroup(groupId, name) {
+    return (await request('/api/admin/groups', { method: 'PATCH', body: { groupId, name } })).data;
+  }
+
+  async function deleteAdminGroup(groupId, confirmName) {
+    return (await request('/api/admin/groups', { method: 'DELETE', body: { groupId, confirmName } })).data;
+  }
+
+  async function updateAdminMemberRole({ userId, groupId, role }) {
+    return (await request('/api/admin/members', { method: 'PATCH', body: { userId, groupId, role } })).data;
+  }
+
+  async function removeAdminMember({ userId, groupId }) {
+    return (await request('/api/admin/members', { method: 'DELETE', body: { userId, groupId } })).data;
+  }
+
+  async function resetAdminUserPassword({ userId, password, confirmPassword }) {
+    return (await request('/api/admin/users/password', {
+      method: 'PUT',
+      body: { userId, password, confirmPassword },
+    })).data;
+  }
+
+  async function deleteAdminUser({ userId, confirmName }) {
+    return (await request('/api/admin/users', { method: 'DELETE', body: { userId, confirmName } })).data;
+  }
+
+  async function rotateAdminInvite({ userId, groupId }) {
+    return (await request('/api/admin/invites', { method: 'POST', body: { userId, groupId } })).data;
+  }
+
+  async function deleteAdminCard({ cardId, groupId }) {
+    return (await request('/api/admin/cards', { method: 'DELETE', body: { cardId, groupId } })).data;
+  }
+
   async function switchGroup(groupId) {
     const { data } = await request('/api/profile/group', { method: 'PUT', body: { groupId } });
     const next = applySession(data);
@@ -386,13 +429,6 @@ export function createCardSession({
     if (!current) return;
     current = { ...current, cards: current.cards.filter((card) => card.id !== cardId) };
     emitCards(current.cards);
-  }
-
-  async function deleteCard(cardId) {
-    if (!current?.isAdmin) throw new ApiError(403, 'ADMIN_REQUIRED', '需要管理员权限');
-    const { data } = await request('/api/cards', { method: 'DELETE', body: { cardId } });
-    if (!data.deleted) throw new ApiError(500, 'INVALID_RESPONSE', '撤卡响应不完整');
-    removeCard(cardId);
   }
 
   async function refresh() {
@@ -590,9 +626,18 @@ export function createCardSession({
     rotateInvite,
     saveCard,
     createGroup,
+    listAdminGroups,
+    readAdminGroup,
+    renameAdminGroup,
+    deleteAdminGroup,
+    updateAdminMemberRole,
+    removeAdminMember,
+    resetAdminUserPassword,
+    deleteAdminUser,
+    rotateAdminInvite,
+    deleteAdminCard,
     switchGroup,
     joinGroup,
-    deleteCard,
     refresh,
     get current() { return current; },
     get hasToken() { return Boolean(token); },
