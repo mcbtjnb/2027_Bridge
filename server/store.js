@@ -55,6 +55,8 @@ function hasUnsafeDisplayCharacter(value) {
 
 export const isValidDisplayName = (name) => typeof name === 'string' &&
   name.trim().length >= 1 && name.trim().length <= 20 && !hasUnsafeDisplayCharacter(name);
+export const isValidGroupName = (name) => typeof name === 'string' &&
+  name.trim().length >= 1 && name.trim().length <= 32 && !hasUnsafeDisplayCharacter(name);
 export const isValidPassword = (password) => typeof password === 'string' &&
   password.length >= 6 && password.length <= 64 && !hasUnpairedSurrogate(password);
 export const passwordStrengthError = (password) => {
@@ -72,7 +74,7 @@ export const normalizeInviteCode = (value) => typeof value === 'string'
 export const isValidInviteCode = (value) => typeof value === 'string' && value === normalizeInviteCode(value) && new RegExp(`^[${INVITE_ALPHABET}]{12}$`).test(value);
 export const formatInviteCode = (value) => value.replace(/(.{4})(?=.)/g, '$1-');
 export const generateInviteCode = (users, invitations = []) => {
-  const active = new Set(users.map((user) => user.inviteCode));
+  const active = new Set(users.flatMap((user) => [user.inviteCode, ...(user.groupInvites || []).map((invite) => invite.code)]));
   const used = new Set(invitations.map((item) => item.codeHash));
   let code;
   do {
@@ -216,6 +218,20 @@ function checkUsers(users, groupIds, version) {
     if (version >= 4 && (!isValidTimestamp(user.inviteCreatedAt) || !isValidTimestamp(user.inviteExpiresAt) ||
         user.inviteExpiresAt !== user.inviteCreatedAt + INVITE_TTL_MS)) {
       throw new Error('用户邀请码有效期无效');
+    }
+    if (hasOwn(user, 'groupInvites')) {
+      if (!Array.isArray(user.groupInvites)) throw new Error('用户分组邀请码无效');
+      const inviteGroups = new Set();
+      for (const invite of user.groupInvites) {
+        if (!isObject(invite) || typeof invite.groupId !== 'string' || !groupIds.has(invite.groupId) ||
+            invite.groupId === user.groupId || !belongsToGroup(user, invite.groupId) || inviteGroups.has(invite.groupId) ||
+            !isValidInviteCode(invite.code) || inviteCodes.has(invite.code) || !isValidTimestamp(invite.createdAt) ||
+            !isValidTimestamp(invite.expiresAt) || invite.expiresAt !== invite.createdAt + INVITE_TTL_MS) {
+          throw new Error('用户分组邀请码无效');
+        }
+        inviteGroups.add(invite.groupId);
+        inviteCodes.add(invite.code);
+      }
     }
     if (hasOwn(user, 'role') && !['admin', 'member'].includes(user.role)) throw new Error('用户角色无效');
     if (hasOwn(user, 'memberships') && (!Array.isArray(user.memberships) || user.memberships.length === 0 ||
@@ -537,6 +553,11 @@ function completeRuntimeState(draft, previous) {
       user.kdf = { ...CURRENT_KDF };
     }
     user.memberships = [...new Set([user.groupId, ...(user.memberships || [])])];
+    const groupInvites = user.groupInvites || (user.groupInvites = []);
+    for (const groupId of user.memberships) {
+      if (groupId === user.groupId || groupInvites.some((invite) => invite.groupId === groupId)) continue;
+      groupInvites.push({ groupId, code: generateInviteCode(draft.users, draft.invitations), createdAt: now, expiresAt: now + INVITE_TTL_MS });
+    }
     if (user.totpPending && now - user.totpPending.createdAt > 10 * 60 * 1000) delete user.totpPending;
     if (old && old.inviteCode !== user.inviteCode) {
       user.inviteCreatedAt = now;

@@ -361,6 +361,13 @@ export function createCardSession({
     return mergeCard(data.card);
   }
 
+  async function createGroup(name) {
+    const { data } = await request('/api/admin/groups', { method: 'POST', body: { name } });
+    const next = applySession(data);
+    connectEvents();
+    return next;
+  }
+
   async function switchGroup(groupId) {
     const { data } = await request('/api/profile/group', { method: 'PUT', body: { groupId } });
     const next = applySession(data);
@@ -582,6 +589,7 @@ export function createCardSession({
     disableTotp,
     rotateInvite,
     saveCard,
+    createGroup,
     switchGroup,
     joinGroup,
     deleteCard,

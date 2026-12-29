@@ -320,6 +320,7 @@ function init() {
     onUpdatePassword: (details) => cardSession.updatePassword(details),
     onSwitchGroup: (groupId) => cardSession.switchGroup(groupId),
     onJoinGroup: (inviteCode) => cardSession.joinGroup(inviteCode),
+    onCreateGroup: (name) => cardSession.createGroup(name),
     onSetupTotp: (currentPassword) => cardSession.setupTotp(currentPassword),
     onEnableTotp: (code) => cardSession.enableTotp(code),
     onDisableTotp: (details) => cardSession.disableTotp(details),

@@ -10,6 +10,7 @@ import {
 } from './server/store.js';
 
 const TEST_GROUP = '__bridge_test__';
+const TEST_GROUP_PREFIX = '__bridge_test';
 
 function config() {
   return {
@@ -53,25 +54,27 @@ async function seedTest(store, input) {
 
 async function cleanupTest(store) {
   return store.mutate((draft) => {
-    const group = draft.groups.find((item) => item.normalizedName === normalizeName(TEST_GROUP));
-    if (!group) return { removed: false, users: 0, cards: 0 };
-    const userIds = new Set(draft.users.filter((user) => user.groupId === group.id).map((user) => user.id));
+    const groups = draft.groups.filter((item) => item.normalizedName.startsWith(TEST_GROUP_PREFIX));
+    if (!groups.length) return { removed: false, users: 0, cards: 0 };
+    const groupIds = new Set(groups.map((group) => group.id));
+    const userIds = new Set(draft.users.filter((user) => groupIds.has(user.groupId)).map((user) => user.id));
     const result = {
       removed: true,
       users: userIds.size,
-      cards: draft.cards.filter((card) => card.groupId === group.id).length,
+      cards: draft.cards.filter((card) => groupIds.has(card.groupId)).length,
     };
-    draft.groups = draft.groups.filter((item) => item.id !== group.id);
-    draft.users = draft.users.filter((user) => user.groupId !== group.id);
+    draft.groups = draft.groups.filter((item) => !groupIds.has(item.id));
+    draft.users = draft.users.filter((user) => !groupIds.has(user.groupId));
     for (const user of draft.users) {
       if (!Array.isArray(user.memberships)) continue;
-      user.memberships = user.memberships.filter((id) => id !== group.id);
-      if (user.groupId === group.id && user.memberships.length) user.groupId = user.memberships[0];
+      user.memberships = user.memberships.filter((id) => !groupIds.has(id));
+      user.groupInvites = (user.groupInvites || []).filter((invite) => !groupIds.has(invite.groupId));
+      if (groupIds.has(user.groupId) && user.memberships.length) user.groupId = user.memberships[0];
     }
-    draft.sessions = draft.sessions.filter((session) => session.groupId !== group.id);
-    draft.cards = draft.cards.filter((card) => card.groupId !== group.id);
-    draft.invitations = draft.invitations.filter((record) => record.groupId !== group.id);
-    draft.idempotency = draft.idempotency.filter((record) => record.groupId !== group.id);
+    draft.sessions = draft.sessions.filter((session) => !groupIds.has(session.groupId));
+    draft.cards = draft.cards.filter((card) => !groupIds.has(card.groupId));
+    draft.invitations = draft.invitations.filter((record) => !groupIds.has(record.groupId));
+    draft.idempotency = draft.idempotency.filter((record) => !groupIds.has(record.groupId));
     return result;
   });
 }

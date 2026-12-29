@@ -46,6 +46,7 @@ export function createAuthUI({
   onUpdatePassword,
   onSwitchGroup,
   onJoinGroup,
+  onCreateGroup,
   onSetupTotp,
   onEnableTotp,
   onDisableTotp,
@@ -124,7 +125,7 @@ export function createAuthUI({
     </section>`;
   root.append(gate);
 
-  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSwitchGroup, onJoinGroup, onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite });
+  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSwitchGroup, onJoinGroup, onCreateGroup, onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite });
   const forms = {
     login: gate.querySelector('.auth-login-form'),
     register: gate.querySelector('.auth-register-form'),
