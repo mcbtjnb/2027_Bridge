@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'no
 import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import mysql from 'mysql2/promise';
 
 const BRIDGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scryptAsync = promisify(scrypt);
@@ -841,4 +842,163 @@ export class Store {
     })();
     return this.closePromise;
   }
+}
+
+
+const MYSQL_LOCK_NAME = 'bridge_post_state_v4';
+
+export class MySqlStore extends Store {
+  constructor({ host, port = 3306, user, password, database, maxQueue = DEFAULT_MAX_QUEUE } = {}) {
+    super(resolveDataFile(), { maxQueue });
+    if (![host, user, database].every((value) => typeof value === 'string' && value.trim()) ||
+        typeof password !== 'string' || !password || !Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) {
+      throw new TypeError('MySQL 连接配置不完整或无效');
+    }
+    this.pool = mysql.createPool({
+      host: host.trim(),
+      port: Number(port),
+      user: user.trim(),
+      password,
+      database: database.trim(),
+      connectionLimit: 4,
+      maxIdle: 2,
+      idleTimeout: 60_000,
+      queueLimit: 32,
+      connectTimeout: 5000,
+      enableKeepAlive: true,
+      charset: 'utf8mb4',
+    });
+    this.backend = 'mysql';
+  }
+
+  async readState(executor, migrate = true) {
+    const [rows] = await executor.execute('SELECT revision, payload FROM bridge_state WHERE id = 1');
+    if (rows.length !== 1) throw storeError('MySQL 数据快照不存在', 409, 'STORE_NOT_INITIALIZED');
+    const raw = typeof rows[0].payload === 'string' ? JSON.parse(rows[0].payload) : structuredClone(rows[0].payload);
+    if (migrate) return { raw, state: migrateData(raw), revision: Number(rows[0].revision) };
+    validateV4(raw);
+    return { raw, state: structuredClone(raw), revision: Number(rows[0].revision) };
+  }
+
+  async init({ readOnly = false } = {}) {
+    if (this.initialized) return;
+    this.readOnly = readOnly;
+    try {
+      if (!readOnly) {
+        await this.pool.query(`CREATE TABLE IF NOT EXISTS bridge_state (
+          id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+          revision BIGINT UNSIGNED NOT NULL,
+          payload JSON NOT NULL
+        ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4`);
+        await this.pool.execute(
+          'INSERT IGNORE INTO bridge_state (id, revision, payload) VALUES (1, 0, ?)',
+          [JSON.stringify(emptyState())],
+        );
+      }
+      this.initialized = true;
+      await this.refresh();
+    } catch (error) {
+      this.closing = true;
+      this.initialized = false;
+      await this.waitForIdle();
+      await this.pool.end().catch(() => {});
+      throw error;
+    }
+  }
+
+  async refresh() {
+    if (this.readOnly) {
+      const { state } = await this.readState(this.pool, false);
+      this.state = state;
+      return;
+    }
+    return this.mutate(() => null);
+  }
+
+  async runMutation({ fn, signal }) {
+    const connection = await this.pool.getConnection();
+    let locked = false;
+    let transaction = false;
+    try {
+      const [lockRows] = await connection.query('SELECT GET_LOCK(?, 10) AS acquired', [MYSQL_LOCK_NAME]);
+      if (Number(lockRows[0]?.acquired) !== 1) throw storeError('MySQL 写锁繁忙，请稍后重试', 503, 'STORE_BUSY');
+      locked = true;
+      const { raw, state: latest, revision } = await this.readState(connection);
+      throwIfAborted(signal);
+      const draft = structuredClone(latest);
+      pruneDraftSessions(draft);
+      pruneIdempotency(draft);
+      const result = await fn(draft, signal);
+      throwIfAborted(signal);
+      completeRuntimeState(draft, latest);
+      pruneDraftSessions(draft);
+      pruneIdempotency(draft);
+      validateV4(draft);
+      const changed = !isDeepStrictEqual(raw, latest) || !isDeepStrictEqual(draft, latest);
+      if (!changed) {
+        this.state = latest;
+        return result;
+      }
+      await connection.beginTransaction();
+      transaction = true;
+      const [update] = await connection.execute(
+        'UPDATE bridge_state SET revision = revision + 1, payload = ? WHERE id = 1 AND revision = ?',
+        [JSON.stringify(draft), revision],
+      );
+      if (update.affectedRows !== 1) throw storeError('MySQL 数据已被其他实例更新，请重试', 409, 'STORE_STALE');
+      await connection.commit();
+      transaction = false;
+      this.state = draft;
+      return result;
+    } catch (error) {
+      if (transaction) await connection.rollback().catch(() => {});
+      throw error;
+    } finally {
+      if (locked) await connection.query('SELECT RELEASE_LOCK(?)', [MYSQL_LOCK_NAME]).catch(() => {});
+      connection.release();
+    }
+  }
+
+  async importState(state) {
+    validateV4(state);
+    return this.mutate((draft) => {
+      if (['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency'].some((key) => draft[key].length)) {
+        throw storeError('目标 MySQL 数据库不是空库，已拒绝覆盖', 409, 'STORE_NOT_EMPTY');
+      }
+      for (const key of ['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency']) {
+        draft[key] = structuredClone(state[key]);
+      }
+      return {
+        groups: draft.groups.length,
+        users: draft.users.length,
+        sessions: draft.sessions.length,
+        cards: draft.cards.length,
+        invitations: draft.invitations.length,
+        idempotency: draft.idempotency.length,
+      };
+    });
+  }
+
+  close() {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    this.closePromise = (async () => {
+      await this.waitForIdle();
+      await this.pool.end();
+      this.initialized = false;
+    })();
+    return this.closePromise;
+  }
+}
+
+export function createConfiguredStore({ dataDir, maxQueue = DEFAULT_MAX_QUEUE } = {}) {
+  if (!process.env.DB_HOST) return new Store(resolveDataFile(dataDir), { maxQueue });
+  return new MySqlStore({
+    host: process.env.DB_HOST,
+    port: process.env.DB_PORT || 3306,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
+    maxQueue,
+  });
 }

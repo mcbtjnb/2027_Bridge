@@ -9,6 +9,7 @@ tmp/
 .tmp/
 .tmp-*/
 .tmp-api-data/
+.deploy/
 .env*
 !.env.example
 *.bak

@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  Store,
+  createConfiguredStore,
   PAPER_COLORS,
   PAPER_PATTERNS,
   isObject,
@@ -21,7 +21,6 @@ import {
   isValidInviteCode,
   formatInviteCode,
   generateInviteCode,
-  resolveDataFile,
 } from './server/store.js';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -45,6 +44,8 @@ const IDEMPOTENCY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const PERSISTENCE_FAILURE_TTL_MS = 60 * 1000;
 const SCRYPT_CONCURRENCY = 2;
 const SCRYPT_QUEUE_LIMIT = 32;
+const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS || '').split(',')
+  .map((value) => value.trim()).filter(Boolean).map((value) => new URL(value).origin));
 
 const MIME_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'],
@@ -366,12 +367,13 @@ function checkJsonContentType(req) {
   }
 }
 
-function checkAnonymousOrigin(req) {
-  const fetchSite = req.headers['sec-fetch-site'];
-  if (typeof fetchSite === 'string' && !['same-origin', 'none'].includes(fetchSite.toLowerCase())) {
-    throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '拒绝跨站匿名请求');
-  }
+function checkRequestOrigin(req) {
   const origin = req.headers.origin;
+  const allowedCrossOrigin = typeof origin === 'string' && ALLOWED_ORIGINS.has(origin);
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && !['same-origin', 'none'].includes(fetchSite.toLowerCase()) && !allowedCrossOrigin) {
+    throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '拒绝跨站请求');
+  }
   if (origin === undefined) return;
   if (typeof origin !== 'string') throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '请求来源无效');
   let parsed;
@@ -384,7 +386,8 @@ function checkAnonymousOrigin(req) {
     ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
     : '';
   const protocol = forwarded ? `${forwarded}:` : req.socket.encrypted ? 'https:' : 'http:';
-  if (parsed.host !== req.headers.host || parsed.protocol !== protocol || parsed.origin !== origin.replace(/\/$/, '')) {
+  const sameOrigin = parsed.host === req.headers.host && parsed.protocol === protocol && parsed.origin === origin.replace(/\/$/, '');
+  if (!sameOrigin && !(allowedCrossOrigin && parsed.origin === origin)) {
     throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '请求来源与目标不一致');
   }
 }
@@ -449,6 +452,14 @@ function readJson(req, context) {
 
 function applySecurityHeaders(res) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+}
+
+function applyCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  res.setHeader('Vary', 'Origin');
+  if (typeof origin === 'string' && ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
 }
 
 function sendJson(res, status, payload, headers = {}) {
@@ -689,7 +700,7 @@ function parseArgs(argv) {
 }
 
 export async function createApp({ apiOnly = false, dataDir } = {}) {
-  const store = new Store(resolveDataFile(dataDir));
+  const store = createConfiguredStore({ dataDir });
   await store.init();
 
   const authLimiter = new RateLimiter();
@@ -807,7 +818,32 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
     const clients = sseGroups.get(groupId);
     if (!clients) return;
     const chunk = `event: card\ndata: ${JSON.stringify({ card })}\n\n`;
-    for (const client of [...clients]) writeSse(client, chunk);
+    for (const client of [...clients]) {
+      if (writeSse(client, chunk)) client.snapshot = JSON.stringify(groupCards(store.state, groupId));
+    }
+  };
+
+  let syncingSse = false;
+  const syncSseSnapshots = async () => {
+    if (closing || syncingSse || sseClients.size === 0 || typeof store.refresh !== 'function') return;
+    syncingSse = true;
+    try {
+      await store.refresh();
+      reconcileSse();
+      for (const client of [...sseClients]) {
+        const cards = groupCards(store.state, client.groupId);
+        const snapshot = JSON.stringify(cards);
+        if (snapshot !== client.snapshot && writeSse(client,
+          `event: cards\ndata: ${JSON.stringify({ groupId: client.groupId, cards })}\n\n`)) {
+          client.snapshot = snapshot;
+        }
+      }
+    } catch (error) {
+      lastPersistenceFailure = Date.now();
+      console.error(`[server] 同步跨实例数据失败：${error.message}`);
+    } finally {
+      syncingSse = false;
+    }
   };
 
   const mutate = async (context, operation) => {
@@ -874,6 +910,19 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
       if (isApi && pathname !== rawPath) throw new HttpError(404, 'NOT_FOUND', '接口不存在');
 
       if (isApi) {
+        applyCorsHeaders(req, res);
+        checkRequestOrigin(req);
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, {
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+            'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+            'Access-Control-Max-Age': '600',
+          });
+          res.end();
+          return;
+        }
+        await store.refresh?.();
         switch (pathname) {
           case '/api/health': {
             if (req.method !== 'GET') throw methodNotAllowed(['GET']);
@@ -886,7 +935,6 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             req.auditEvent = 'register';
             if (req.method !== 'POST') throw methodNotAllowed(['POST']);
             consumeIp(req, 'register', 10);
-            checkAnonymousOrigin(req);
             const input = validateRegistrationInput(await readJson(req, context));
             const normalizedName = normalizeName(input.displayName);
             const scopedKey = nameKey(req, input.displayName, 'register');
@@ -954,7 +1002,6 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             }
             if (req.method === 'POST') {
               consumeIp(req, 'login', 30);
-              checkAnonymousOrigin(req);
               const input = validateSessionInput(await readJson(req, context));
               const normalizedName = normalizeName(input.displayName);
               const scopedKey = nameKey(req, input.displayName, 'login');
@@ -1220,8 +1267,10 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             res.on('close', client.cleanup);
             res.on('error', client.cleanup);
             securityLog('sse_connect', 'success', req);
+            const initialCards = groupCards(store.state, auth.group.id);
+            client.snapshot = JSON.stringify(initialCards);
             if (!writeSse(client, 'retry: 2500\n\n') || !writeSse(client,
-              `event: ready\ndata: ${JSON.stringify({ groupId: auth.group.id, cards: groupCards(store.state, auth.group.id) })}\n\n`)) return;
+              `event: ready\ndata: ${JSON.stringify({ groupId: auth.group.id, cards: initialCards })}\n\n`)) return;
             return;
           }
 
@@ -1295,6 +1344,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
   }, 20_000);
   heartbeatTimer.unref();
 
+  const syncTimer = setInterval(syncSseSnapshots, 2500);
+  syncTimer.unref();
+
   const pruneTimer = setInterval(() => {
     store.pruneExpiredSessions().then(reconcileSse).catch((error) => {
       lastPersistenceFailure = Date.now();
@@ -1310,6 +1362,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
       if (closePromise) return closePromise;
       closing = true;
       clearInterval(heartbeatTimer);
+      clearInterval(syncTimer);
       clearInterval(pruneTimer);
       for (const client of [...sseClients]) closeSse(client, true);
       closePromise = (async () => {

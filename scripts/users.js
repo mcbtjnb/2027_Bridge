@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import {
-  Store,
+  createConfiguredStore,
   hashPassword,
   normalizeName,
   passwordStrengthError,
@@ -10,7 +10,6 @@ import {
   isValidInviteCode,
   generateInviteCode,
   sha256,
-  resolveDataFile,
   INVITE_TTL_MS,
 } from '../server/store.js';
 
@@ -312,7 +311,7 @@ async function main() {
   const readOnly = !WRITE_COMMANDS.has(command);
   if (!readOnly) console.error('[users] 写命令要求先停止 Node 服务；检测到在线写锁时会拒绝操作。');
 
-  const store = new Store(resolveDataFile());
+  const store = createConfiguredStore();
   await store.init({ readOnly });
   try {
     if (command === 'list') {

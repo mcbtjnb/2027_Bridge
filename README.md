@@ -18,7 +18,7 @@
 - 两种展示：三维小屋展示最近 8 张，完整贺卡墙展示本组全部记录。
 - 会话恢复：刷新后自动登录；支持退出、会话失效处理和移动端布局。
 
-运行时直接依赖只有 Three.js。后端、会话、实时事件和静态文件服务均使用 Node.js 自带模块，不需要数据库或额外服务依赖。
+前端运行时依赖 Three.js；后端使用 Node.js 内置模块和 `mysql2`。本地开发默认使用 JSON 文件存储，设置 `DB_HOST` 后切换为 MySQL，阿里云函数计算（FC）生产部署使用现有 RDS。
 
 ## 项目位置与组成
 
@@ -121,6 +121,43 @@ DATA_DIR=./private-data PORT=9000 npm run preview
 后端 API 域名确定后，在仓库 **Settings → Secrets and variables → Actions → Variables** 中新增 `VITE_API_ORIGIN`，值只填源站，例如 `https://api.example.com`。重新运行 Pages 工作流后，登录、共享贺卡和 SSE 请求会发往该源站，构建出的 CSP 也会只允许这个额外 API 源。该值不是密码，不要在其中填写 token、AK 或数据库凭据。
 
 API 地址未配置时，Pages 前端请求同源 `/api`；完整登录和共享功能仍需单独部署 Node 后端并配置对应的跨源访问规则。
+
+## 阿里云 FC + RDS 短期部署
+
+`scripts/deploy-fc.js` 使用本机 `ALIYUN_PROFILE`（默认 `christmas`）创建独立的 `bridge-post-2027` 函数、`bridge_post` 数据库和 `bridge_app` 普通账号。它复用现有杭州 RDS、VPC 和 FC 的 HTTPS 触发器，不创建 ECS 或新 RDS，也不要求单独购买域名。
+
+```bash
+npm run deploy:fc
+```
+
+脚本输出 `apiOrigin` 后，将其设为仓库 Actions 变量并重新发布 Pages：
+
+```bash
+gh variable set VITE_API_ORIGIN --repo mcbtjnb/2027_Bridge --body "https://<函数触发器域名>"
+gh workflow run "Deploy Pages" --repo mcbtjnb/2027_Bridge --ref main
+```
+
+部署打包只包含后端源码和生产依赖，不包含 `.git`、本地数据、审计报告、前端 `src/` 或部署 SDK。重复部署复用函数中已有的数据库凭据；函数尚不存在而专用账号已存在时，脚本会重置该专用账号密码以恢复中断的首次部署，不会重置其他项目账号。
+
+数据库环境变量为 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`。`ALLOWED_ORIGINS` 是逗号分隔的精确 Origin 白名单，本项目为 `https://mcbtjnb.github.io`，不包含页面路径。API 支持 OPTIONS 预检和 `Authorization` / `Content-Type` 请求头；其他跨站 Origin 会被拒绝。
+
+MySQL 使用带版本号的 JSON 快照、事务和跨进程写锁；每个 FC 实例仍保留内存中的会话和限流状态，并通过 2.5 秒快照同步向本实例的 SSE 客户端传播其他实例的变更。免费额度和可能产生的超额费用以阿里云账单为准。
+
+真实数据迁移是独立的显式操作：
+
+```bash
+npm run migrate:mysql
+```
+
+该命令会先备份 `data/river-post.json`，在临时副本上完成 v1–v3 到 v4 的升级和校验，再通过无公网触发器的临时管理函数在 VPC 内导入；原始 JSON 不会被改写，完成后删除管理函数和临时副本。只有目标 MySQL 为空时才导入，目标非空会拒绝覆盖。备份文件由 `data/*.json` 规则排除在 Git 之外。不要在未确认备份和目标数据库的情况下对真实数据执行迁移。
+
+当前短期方案计划在 **2027-01-26 00:00（北京时间）** 后停用：RDS 不续费，另行删除 `bridge-post-2027` 函数；RDS 到期本身不会删除 FC 函数。到期清理命令：
+
+```bash
+aliyun fc DeleteFunction --profile christmas --region cn-hangzhou --functionName bridge-post-2027
+```
+
+函数调用和存储仍有超出免费额度的可能。请在[阿里云预算管理](https://help.aliyun.com/zh/user-center/how-to-manage-a-budget)中设置月度预算及 50% / 80% / 95% 告警；本次未能通过现有 CLI 完成预算告警配置。
 
 ## 登录、邀请注册与分组
 
@@ -391,7 +428,10 @@ bridge/
 │   └── store.js                 # 密码、邀请码、数据校验、迁移与原子持久化
 ├── scripts/
 │   ├── dev.js                   # 默认回环同时启动并管理 API 与 Vite，处理退出信号清理
-│   └── users.js                 # 离线添加、重置密码、查看和移除预登记用户
+│   ├── users.js                 # 离线添加、重置密码、查看和移除预登记用户
+│   ├── deploy-fc.js             # 创建或更新 FC 生产函数、HTTPS 触发器和独立 RDS 数据库
+│   ├── admin-fc.js              # 调用无公网触发器的管理函数，执行迁移和测试组清理
+│   └── admin-handler.js         # 管理函数内部的种子测试、测试组清理和迁移逻辑
 ├── public/
 │   └── assets/
 │       ├── sky.webp
@@ -463,6 +503,9 @@ node --check server.js
 node --check server/store.js
 node --check scripts/dev.js
 node --check scripts/users.js
+node --check scripts/deploy-fc.js
+node --check scripts/admin-fc.js
+node --check scripts/admin-handler.js
 node --check src/main.js
 node --check src/auth/login.js
 node --check src/auth/profile.js
