@@ -7,8 +7,9 @@
 - **短信认证（号码认证服务 PNVS，API 版）**
   - 个人实名账号已开通，按量后付费（约 ¥0.06/条，发送失败不计费，核验免费），未购买套餐包。
   - 系统赠送签名：`恒创联众`
-  - 赠送模板：注册 `100001`、重置密码 `100003`、绑定手机号 `100004`（`templateParam` 传 `{"code":"##code##","min":"5"}`，由阿里云生成并校验，支持 `CheckSmsVerifyCode` 闭环）。
-  - 参数固定：6 位纯数字（`CodeLength: 6`、`CodeType: 1`）、有效期 300 秒、重发覆盖旧码（`DuplicatePolicy: 1`）、60 秒重发间隔、`ReturnVerifyCode: false`（绝不把验证码返回到业务接口响应里）。
+  - 赠送模板：注册 `100001`、重置密码 `100003`、绑定新手机号 `100004`、换绑时验证原绑定手机号（`bind_old`）`100002`（`templateParam` 传 `{"code":"##code##","min":"5"}`，由阿里云生成并校验，支持 `CheckSmsVerifyCode` 闭环）。
+  - 参数固定：6 位纯数字（`CodeLength: 6`、`CodeType: 1`）、有效期 300 秒、同方案内重发覆盖旧码（`DuplicatePolicy: 1`）、60 秒重发间隔、`ReturnVerifyCode: false`（绝不把验证码返回到业务接口响应里）。
+  - **服务商侧用途隔离（`SchemeName`）**：发码与核验均传同一个 `schemeName`（注册 `bridge-register`、找回 `bridge-reset`、新号绑定 `bridge-bind`、原号验证 `bridge-old`），阿里云侧不同方案内的验证码互相隔离，A 用途的码在 B 用途方案下核验不会 PASS，且 B 用途重发不会覆盖 A 用途的码；同时发码/核验传 `outId = challengeId` 便于对账，记录返回的 `bizId` 作为 `providerMessageId`（注意：官方文档未承诺 `outId` 在核验时做强匹配，用途绑定主要由 `SchemeName` + 应用层 challenge 保证）。
   - 控制台「状态报告接收」两个开关保持关闭，未开启回执推送。
 
 - **阿里云验证码 2.0（按量版）**
@@ -25,19 +26,22 @@
   - 人机验证服务端强制验签：检查 `body.code === 'Success'` 且 `body.result.verifyResult === true` 及 `sceneId` 一致；接口异常时**失败关闭（fail closed）**返回 503，绝不放行发码（防止阿里云 SDK 容灾机制或假回调绕过）。
   - 短信发送错误映射：平台频控 `FREQUENCY_FAIL` / `BUSINESS_LIMIT_CONTROL` 映射为 429；其余失败映射为 502，不把内部错误细节暴露给客户端。
   - 验码结果判定：只认 `model.verifyResult === 'PASS'`；阿里返回的 `isv.ValidateFail`（HTTP 400 异常）映射为验证不通过（`false`），不误报 500。
-  - 限频规则（基于事务内 `smsLog` 记录计算）：同手机号 60 秒 1 条、1 小时 3 条、24 小时 5 条；同 IP（哈希存储）1 小时 15 条、24 小时 40 条；**全站每日硬上限默认 200 条**（可用环境变量 `SMS_DAILY_LIMIT` 调整，按东八区日期划分）。验证码错误 15 分钟内满 5 次锁定 15 分钟。
+  - 限频规则（基于事务内 `smsLog` 记录计算）：发码同手机号 60 秒 1 条、1 小时 3 条、24 小时 5 条；同 IP（哈希存储）1 小时 15 条、24 小时 40 条；**全站每日硬上限默认 200 条**（可用环境变量 `SMS_DAILY_LIMIT` 调整，按东八区日期划分）。
+  - 核验尝试次数改为**按 challenge 在存储事务内原子预占**（上限 `SMS_CHECK_MAX_ATTEMPTS = 5` 次，超过即作废该 challenge 并在事务内直接返回 429，不再调用服务商）；后四位输错单独按 `(nameHash, ipHash)` 记录 `kind:'suffix'`（15 分钟内 10 次限制该组合继续发码，不占用也不锁死短信验证码核验）；公开找回接口另有按真实客户端 IP 哈希的持久化 `guard` 冷却（10 次/分、40 次/15 分）。
 
 - **`server/store.js`（修改）**
-  - 顶层状态新增可选数组 `smsLog`（保存 `send` / `attempt` 记录，含时间戳和哈希值，不含明文手机号），每次事务 `completeRuntimeState` 自动修剪为最近 48 小时、最多 5000 条，保证快照大小可控；跨 FC 实例依赖现有 MySQL `GET_LOCK` 事务天然一致。
-  - `validateV4` / `checkUsers` 新增对 `phoneEnc` / `phoneHash` / `phoneMasked` 的格式校验及**手机号哈希全站唯一性校验**；`AUDIT_EVENTS` 新增 `password_reset_sms`、`phone_bind` 两种审计事件。
+  - 顶层状态包含 `smsLog`（`send` / `attempt` / `guard` 安全日志，仅哈希与时间戳、用途、challengeId 等，不含明文手机号）与 `smsChallenges`（发码挑战状态机：`{id, purpose, phoneHash, userId?, sessionHash?, ipHash, createdAt, expiresAt, attempts, consumed, verified, providerMessageId?}`）；每次事务 `completeRuntimeState` 自动修剪过期数据并控制条数上限（`smsLog` 48 小时/5000 条，`smsChallenges` 2000 条），跨 FC 实例依赖现有 MySQL `GET_LOCK` 全局串行事务。
+  - 用户记录新增 `phoneBoundAt`、`phoneBindingId`、`phoneHistory`（最近 20 条绑定/换绑/解绑历史：时间、动作、新旧脱敏号码、操作者 ID、IP、challengeId、providerMessageId，均通过格式校验，旧数据自动迁移补全）。
+  - `validateV4` / `checkUsers` 校验上述字段格式及**手机号哈希全站唯一性校验**；`AUDIT_EVENTS` 包含 `password_reset_sms`、`phone_bind`、`phone_unbind`；`AUDIT_KEYS` 支持 `oldPhoneMasked`、`newPhoneMasked`、`phoneAction`、`challengeId`、`providerMessageId`。
 
 - **`server.js`（修改）**
   - `MAINTENANCE_MODE` 改为 `process.env.MAINTENANCE_MODE !== 'false'`（**默认仍为开启**，生产环境行为不变；只有显式设环境变量 `MAINTENANCE_MODE=false` 才关闭，供本地测试使用）。
   - 新增路由：
     - `GET /api/auth-config`：公开返回前端需要的 `sceneId`、`prefix` 和 `smsEnabled`（这些本身需在浏览器端使用，不是秘密）。
-    - `POST /api/sms/send`：发码前强制先过 `VerifyIntelligentCaptcha` 服务端验签，再在 MySQL 事务里原子完成「邀请码有效性 / 手机号查重或重置账号查询 / 跨实例频控」并写入预占发送记录，最后在**锁外**调用阿里云发码 API；若阿里发码失败会删除预占记录退还配额。
-    - `POST /api/password/reset`：凭绑定手机短信码重置密码。重置成功会更新 scrypt 密码哈希、作废旧邀请码并轮换新邀请码、**删除该用户全部登录会话（踢下线）并断开其 SSE 长连接**，清除该手机号错误尝试计数，写入审计日志。
-    - `PUT /api/profile/phone`：已登录用户凭短信码绑定或更换本人手机号（需已过登录鉴权，无需再过一次人机验证）。
+    - `POST /api/sms/send`：`bind` 与 `bind_old` 强制先登录鉴权（匿名 401，不弹人机验证不发短信）；所有人机验证票据先经 `VerifyIntelligentCaptcha` 服务端验签；再在 MySQL 全局锁事务内原子完成「持久化 IP guard / 邀请码或手机号查重或后四位比对 / 跨实例频控 / 写入预占 `send` 日志与 `smsChallenges` 挑战（旧同用途 challenge 作废）」，随后在**锁外**调用阿里云发码 API；发码失败删除预占日志与挑战退还配额，成功后记账 `providerMessageId` 并写 `securityLog('sms_send','success')`。
+    - `POST /api/password/reset`：凭 `challengeId` + 短信码重置密码。核验前先在事务内原子递增该 challenge `attempts`（失败关闭，存储写不进去绝不调用服务商，不再 `.catch(() => {})`），服务商 PASS 后在事务内标记 `verified`（多因子重试无需重复消耗服务商验证码），最终在改密事务里一次性 `consumed` 消费。重置成功更新 scrypt 密码哈希、轮换邀请码、**删除该用户全部登录会话并断开其 SSE**、作废其他未完成 challenge，写审计。
+    - `PUT /api/profile/phone`：已登录用户绑定/换绑手机号。必须提供并通过 `currentPassword` 校验；原已绑定手机号时必须额外通过发往**原手机号**的 `bind_old` 短信码（绑定当前 `userId` + 当前会话 `sessionHash`）；已启用 TOTP 时必须通过 `totpCode`（动态码或恢复码，在最终事务内原子消费防重放）。全部通过后在同一事务里更新手机号与 `phoneHistory`、**注销该用户除当前会话外的其他全部会话**、作废其他未完成 challenge 并写含新旧脱敏号/IP/会话摘要/challengeId/providerMessageId 的 `phone_bind` 审计。
+    - `DELETE /api/admin/users/phone`：管理员凭 `{userId, confirmName}` 清除某账号手机号绑定（号码丢失/回收/被恶意换绑后的恢复入口），立即作废相关未完成短信挑战并写 `phone_unbind` 审计。
   - `POST /api/register`：在原参数基础上新增必填 `phone`（11 位大陆手机号）和 `smsCode`（6 位数字），先核验阿里短信码通过且手机号未被其他账号绑定后才创建用户；事务内二次查重防止并发抢注同一手机号。
   - `sessionPayload` 新增返回当前用户自身的脱敏手机号 `phoneMasked`（不返回密文或哈希），所有对外用户序列化仍为显式白名单字段，不会泄露 `phoneEnc`、`salt` 等字段。
   - 静态页 `SECURITY_HEADERS` 的 CSP 同步放行阿里云验证码官方域名。
@@ -57,11 +61,14 @@
 - **`src/auth/login.js` / `login.css`（修改）**
   - 注册表单新增「手机号」和「短信验证码 + 获取验证码」字段，提交时先经人机验证发码、再在注册时提交 `phone` + `smsCode`。
   - 找回登录信息页：**保留并默认展示「联系管理员 QQ 3550558896（免费）」二维码卡片并标注为优先推荐**；下方提供可折叠的「手机号短信自助找回（消耗短信）」次入口，仅对已绑定手机号的账号开放。
-  - **找回密码防探测规则（追加）**：用户须先输入用户名和「手机号后四位」（页面提示 `请填写手机号后四位：`），前端先检查格式通过后才唤起人机验证；后端先验人机验证票据，再在事务里解密手机号用 `timingSafeEqual` 常量时间比对后四位，匹配才发短信。**页面全程不显示手机号任何一位数字**（`reset` 发码响应也不返回 `maskedPhone`）。后四位输错会计入防爆破次数（15 分钟内错 5 次锁 15 分钟）并计入全局 IP 失败限流。
+  - **找回密码防探测规则（已按安全审计加固）**：用户须先输入用户名和「手机号后四位」（页面提示 `请填写手机号后四位：`），前端先检查格式通过后才唤起人机验证；后端先验人机验证票据，再在事务里解密手机号用 `timingSafeEqual` 常量时间比对后四位。**页面全程不显示手机号任何一位数字**（`reset` 发码响应不返回 `maskedPhone`）。为防账号枚举与拒绝服务：账号不存在、未绑定手机号、后四位错误在发码接口**统一返回 403 `RESET_SEND_UNAVAILABLE`**（不返回手机号重发冷却状态差异）；找回提交接口对账号不存在/未绑定/挑战无效/验证码错误**统一返回 403 `RESET_VERIFY_FAILED`**。前端保存发码返回的 `challengeId` 并在提交时带上。
   - 对桌面和小高度屏幕调整了注册面板纵向位置与紧凑行距，避免字段过多遮挡大标题或超出视口；移动端沿用原生可滚动面板布局。
 
 - **`src/auth/profile.js` / `profile.css`（修改）**
-  - 个人中心新增第 6 个页签「绑定手机」，tab 网格改为 6 等分自适应；已登录用户可查看脱敏绑定号码并绑定或更换手机号。
+  - 个人中心第 6 个页签「绑定手机」：展示当前脱敏绑定号码；首次绑定需新手机号验证码 + 当前密码；换绑额外展示「获取原手机号验证码」与原手机验证码字段；启用 TOTP 的账号展示动态码/恢复码字段。提交携带 `challengeId`、`oldChallengeId`、`currentPassword` 等，成功后本地清理 challenge 状态并提示其他登录会话已退出。另修复了倒计时组件 `createSmsCooldown` 倒计时结束未重置 `disabled = false` 的小问题（`src/auth/smsVerify.js`）。
+
+- **`src/auth/admin.js`（修改）**
+  - 成员列表展示脱敏手机号 `phoneMasked` 与绑定时间 `phoneBoundAt`；已绑定手机的成员卡片提供「解绑手机」按钮（需输入完整用户名二次确认）；操作记录页支持 `password_reset_sms`、`phone_bind`、`phone_unbind` 中文标签及新旧脱敏手机号、挑战 ID、服务商消息 ID 展示。
 
 - **`src/auth/session.js`、`src/main.js`（修改）**
   - 会话数据模型补 `phoneMasked`；新增 `getAuthConfig`、`sendSmsCode`、`resetPasswordBySms`、`updatePhone` 请求方法并接入 `createAuthUI` 回调。
@@ -80,11 +87,50 @@
 | `CAPTCHA_SCENE_ID` | 场景 ID（非秘密） |
 | `CAPTCHA_PREFIX` | 前端身份标（非秘密） |
 | `SMS_SIGN_NAME` | 短信签名（默认 `恒创联众`） |
-| `SMS_TEMPLATE_REGISTER` / `SMS_TEMPLATE_RESET` / `SMS_TEMPLATE_BIND` | 三个赠送模板编号 |
+| `SMS_TEMPLATE_REGISTER` / `SMS_TEMPLATE_RESET` / `SMS_TEMPLATE_BIND` | 赠送模板编号（默认 `100001` / `100003` / `100004`） |
+| `SMS_TEMPLATE_BIND_OLD` | 换绑时验证原手机号模板编号（默认 `100002`） |
 | `SMS_DAILY_LIMIT` | 全站每日短信硬上限（默认 `200`） |
 
 ## 5. 运维与注意事项
 
 - **维护模式**：上线此功能时网站仍处于安全维护模式（`MAINTENANCE_MODE` 默认 `true`，前端根 `index.html` 仍是维护静态页），普通访客看不到注册/找回界面。正式开放前需由管理员明确决定把 `MAINTENANCE_MODE` 关闭并恢复原前端 `index.html`（维护前版本见 git 历史）。
 - **成本兜底**：即使人机验证被高级打码或真人手动通过，攻击者没有目标手机也无法通过短信核验；同时受同手机号/同 IP 限频与全站每日硬上限保护，极端情况下一天短信费用封顶约 `SMS_DAILY_LIMIT × 0.06` 元。可在阿里云费用中心设置预算告警进一步兜底。
-- **更换手机号旧码失效**：换绑手机号或重置密码会使旧会话失效；短信验证码每次重发会自动作废上一条验证码。
+- **会话与验证码失效语义**：换绑手机号成功后**注销该账号除当前会话外的所有其他登录会话**并断开对应 SSE；重置密码成功后**注销全部登录会话**并断开 SSE。同一手机号同一用途重发短信会作废旧的服务端 challenge 并覆盖服务商侧旧验证码；解绑手机号会使相关未完成的短信验证 challenge 全部失效。
+
+## 6. 安全审计整改补充记录（在 `fce692d` 之后）
+
+针对外部安全审计提出的 6 项问题，已逐项修复并做了 17 组本地隔离端到端回归测试（使用本地临时文件存储与本地 mock 阿里云上游，不发真实短信、不碰线上数据库、不关闭线上维护模式）：
+
+1. **换绑手机号接管链（高危）**
+   - 换绑必须校验当前密码 + 原手机号短信码（`bind_old`，发往服务端解密的本人当前绑定手机号）+ TOTP 动态码/恢复码（若启用）。
+   - `purpose: 'bind'`、`'bind_old'` 发码必须先登录（Bearer token）；`bind`/`bind_old` challenge 同时绑定 `userId` 与当前会话 `sessionHash`，跨用户、跨会话或换 token 后均不可使用。
+   - 换绑成功后注销除当前会话外的其他所有会话（`stolenToken` 随即 401）。
+   - 管理员后台新增「解绑手机」按钮与 `DELETE /api/admin/users/phone` 接口（需输入完整用户名确认），解绑即作废相关未完成 challenge。
+
+2. **FC 下真实客户端 IP（已在生产 FC 实测确认）**
+   - 临时探针实测结果（探针已移除）：FC 自定义运行时中 `req.socket.remoteAddress` 是内网网关地址（实测为 `21.0.0.1`）；客户端发送 `X-Forwarded-For: 203.0.113.99` 时，FC 网关转发为 `203.0.113.99, 101.65.77.66`（**真实访客 IP 在最右一项**）；`X-Real-IP` 与 `X-Client-IP` 会原样透传客户端伪造值，**不可信**。
+   - 修复：`clientIp(req)` 在 `TRUST_PROXY=1`（FC 环境变量已配置）时解析 `X-Forwarded-For` 各段、用 `node:net` 的 `isIP` 校验并取**最右一个合法 IP**，缺失时回退 `socket.remoteAddress`。不采信 `X-Real-IP`。
+   - 连带修复：TCP `server.on('connection')` 的单 IP 连接数上限（50）在 `TRUST_PROXY=1` 时不再按网关共享 IP 误限全站，只保留全局连接上限。
+   - 注意：本地或不经可信代理直连部署时必须保持 `TRUST_PROXY` 未设置（此时忽略 XFF，直接用 socket IP）。
+
+3. **验证码错误次数并发绕过与存储错误吞掉**
+   - 移除了旧的「先读 `store.state` 预检 + 事后异步 push + `.catch(() => {})`」逻辑。
+   - 现在在单次 `store.mutate`（MySQL `GET_LOCK` 跨实例全局锁内）里完成「查 challenge → 检查 `attempts` 阈值 → 递增 `attempts` 并写 `attempt` 日志」并**先持久化提交**，提交成功后才在锁外调用阿里云 `CheckSmsVerifyCode`；提交失败直接返回 5xx 且绝不调用服务商（fail-closed）。10 路并发错码测试实测恰好只有 5 次进入服务商调用、其余返回 429。
+   - 服务商核验抛错/超时返回 503 失败关闭；`FREQUENCY_FAIL` 等核验限频映射为 429。
+
+4. **账号/手机号枚举与找回 DoS**
+   - 错误码、HTTP 状态与文案全面统一（发码统一 403 `RESET_SEND_UNAVAILABLE`；重置统一 403 `RESET_VERIFY_FAILED`）。手机号 60 秒重发限频检查放在后四位校验通过之后，避免「冷却中的真实手机号 429、错误后四位 403」差异泄露。重置密码响应不含任何手机号数字。
+   - 未持有有效 `challengeId` 的随机猜测不会触碰任何 challenge 的 `attempts` 也不会调用服务商；后四位输错计数键为 `(nameHash, ipHash)` 而非手机号全局锁，因此攻击者无法从其他 IP 锁死受害者本人发码，也无法锁死已发出的短信验证码核验；另有持久化 IP `guard`（10 次/分、40 次/15 分）与内存指数退避（`authLimiter.failure`）兜底。
+
+5. **审计与手机号历史补齐**
+   - 新增用户 `phoneBoundAt`、`phoneBindingId`、`phoneHistory[]`；`smsLog` 发送记录补 `purpose`、`userId`、`sessionHash`、`challengeId`、`providerMessageId`；成功发码补 `securityLog('sms_send','success')`；审计事件含 `oldPhoneMasked`、`newPhoneMasked`、`phoneAction`、`ip`、`sessionHash`、`challengeId`、`providerMessageId`；管理后台成员列表显示脱敏手机号与绑定时间。明文手机号从不写入审计或 `smsLog`。
+
+6. **验证码 `purpose` 绑定**
+   - 服务商层用不同 `SchemeName` 隔离四种用途（防跨用途重发互相覆盖与跨用途验码）；应用层用 `smsChallenges` 记录绑定 `purpose`/`phoneHash`/`userId`/`sessionHash`/有效期，核验 PASS 只置 `verified`，最终业务事务内一次性置 `consumed`（并发重复提交同一 challenge 只有一个能消费成功）。
+
+## 7. 仍需人工/上线前处理的残余事项
+
+- **RAM 最小权限拆分（需主账号在控制台操作）**：当前短信认证与验证码 2.0 共用同一组 RAM 子账号 AK，且该子账号没有 `ram:CreateUser`/`ram:AttachPolicyToUser` 权限，无法用现有 API 自动拆分。建议主账号登录 RAM 控制台分别建两个子用户：一个仅授权 `dypns:SendSmsVerifyCode`、`dypns:CheckSmsVerifyCode`，另一个仅授权 `captcha:VerifyIntelligentCaptcha`，把两套 AK 分别配置到 FC（届时需相应拆开环境变量名）。不要给它们授管理权限。
+- **`TOTP_KEY` 不可直接轮换**：`TOTP_KEY` 目前同时派生手机号 AES-GCM 加密密钥、`phoneHash` HMAC 密钥、`hashIp` 密钥与 TOTP 密钥加密密钥。直接更换会导致已存手机号密文无法解密、`phoneHash` 与已绑手机号对不上、已启用 TOTP 失效。如确需轮换，必须先备份数据库，再用旧密钥离线解密迁移所有 `phoneEnc`/`phoneHash`/`smsLog`/`smsChallenges` 哈希与 TOTP 密文后才可切换。
+- **第三方脚本供应链信任面**：阿里云验证码前端脚本 `https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js` 在主页面上下文执行，理论上可读取 `localStorage` 中的会话 token；CSP 已限制脚本源为 `self` 与 `o/g/x.alicdn.com`，未加 `unsafe-inline`。这是接入阿里云验证码 2.0 官方接入方式的固有信任面。
+- **维护模式保持开启**：当前线上根页面仍为安全维护静态页、`MAINTENANCE_MODE` 默认开启。正式上线前需明确决定撤维护（恢复前端入口 `index.html`、重新构建，并在 FC 环境变量显式设置 `MAINTENANCE_MODE=false`），然后做少量真实号码的端到端冒烟测试（会产生极少量 ¥0.06/条短信费）。

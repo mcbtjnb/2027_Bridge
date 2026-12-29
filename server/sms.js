@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import OpenApi from '@alicloud/openapi-client';
 import DypnsModule from '@alicloud/dypnsapi20170525';
 import CaptchaModule from '@alicloud/captcha20230305';
@@ -14,15 +14,28 @@ export const SMS_TEMPLATES = {
   register: process.env.SMS_TEMPLATE_REGISTER || '100001',
   reset: process.env.SMS_TEMPLATE_RESET || '100003',
   bind: process.env.SMS_TEMPLATE_BIND || '100004',
+  bind_old: process.env.SMS_TEMPLATE_BIND_OLD || '100002',
 };
+export const SMS_SCHEMES = {
+  register: 'bridge-register',
+  reset: 'bridge-reset',
+  bind: 'bridge-bind',
+  bind_old: 'bridge-old',
+};
+export const SMS_PURPOSES = ['register', 'reset', 'bind', 'bind_old'];
+export const SMS_CHECK_MAX_ATTEMPTS = 5;
 export const SMS_VALID_MINUTES = 5;
 export const SMS_RESEND_INTERVAL_SECONDS = 60;
 export const SMS_CODE_PATTERN = /^\d{6}$/;
 const PHONE_PATTERN = /^1[3-9]\d{9}$/;
+const MASKED_PHONE_PATTERN = /^\d{3}\*{4}\d{4}$/;
+const HASH_PATTERN = /^[0-9a-f]{64}$/;
+const PHONE_ACTIONS = ['bind', 'rebind', 'admin_unbind'];
 const SMS_LOG_MAX = 5000;
 const SMS_LOG_TTL_MS = 48 * 60 * 60 * 1000;
+const SMS_CHALLENGE_MAX = 2000;
 const PHONE_CHECK_WINDOW_MS = 15 * 60 * 1000;
-const PHONE_CHECK_MAX_FAILS = 5;
+const SUFFIX_CHECK_MAX_FAILS = 10;
 
 export const isValidPhone = (value) => typeof value === 'string' && PHONE_PATTERN.test(value.trim());
 export const normalizePhone = (value) => String(value || '').trim();
@@ -70,19 +83,82 @@ export function samePhoneHash(a, b) {
   return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
 }
 
+const isOptString = (value, max) => value === undefined || (typeof value === 'string' && value.length > 0 && value.length <= max);
+const isOptHash = (value) => value === undefined || (typeof value === 'string' && HASH_PATTERN.test(value));
+
 export function pruneSmsLog(state) {
-  const cutoff = Date.now() - SMS_LOG_TTL_MS;
+  const now = Date.now();
+  const cutoff = now - SMS_LOG_TTL_MS;
   const list = Array.isArray(state.smsLog) ? state.smsLog : [];
   state.smsLog = list.filter((item) => item && Number.isFinite(item.t) && item.t >= cutoff &&
-    (item.type === 'send' || item.type === 'attempt')).slice(-SMS_LOG_MAX);
+    (item.type === 'send' || item.type === 'attempt' || item.type === 'guard')).slice(-SMS_LOG_MAX);
+  const challenges = Array.isArray(state.smsChallenges) ? state.smsChallenges : [];
+  state.smsChallenges = challenges.filter((item) => item && Number.isFinite(item.createdAt) &&
+    item.expiresAt > now - 10 * 60 * 1000 &&
+    (!item.consumed || now - (item.consumedAt || item.createdAt) < 60 * 60 * 1000)).slice(-SMS_CHALLENGE_MAX);
 }
 
 export function isValidSmsLogEntry(item) {
   return Boolean(item && typeof item === 'object' && Number.isFinite(item.t) && item.t > 0 &&
-    (item.type === 'send' || item.type === 'attempt') &&
-    (item.phoneHash === undefined || /^[0-9a-f]{64}$/.test(item.phoneHash)) &&
-    (item.ipHash === undefined || /^[0-9a-f]{64}$/.test(item.ipHash)) &&
-    (item.id === undefined || (typeof item.id === 'string' && item.id.length <= 64)));
+    (item.type === 'send' || item.type === 'attempt' || item.type === 'guard') &&
+    (item.purpose === undefined || SMS_PURPOSES.includes(item.purpose)) &&
+    (item.kind === undefined || item.kind === 'suffix' || item.kind === 'code') &&
+    isOptHash(item.phoneHash) && isOptHash(item.ipHash) && isOptHash(item.nameHash) && isOptHash(item.sessionHash) &&
+    isOptString(item.id, 64) && isOptString(item.challengeId, 64) &&
+    isOptString(item.providerMessageId, 128) && isOptString(item.userId, 128));
+}
+
+export function isValidSmsChallenge(item) {
+  const keys = new Set(['id', 'purpose', 'phoneHash', 'userId', 'sessionHash', 'ipHash', 'createdAt', 'expiresAt', 'attempts', 'consumed', 'consumedAt', 'verified', 'providerMessageId']);
+  return Boolean(item && typeof item === 'object' && Object.keys(item).every((key) => keys.has(key)) &&
+    typeof item.id === 'string' && item.id.length > 0 && item.id.length <= 64 &&
+    SMS_PURPOSES.includes(item.purpose) && typeof item.phoneHash === 'string' && HASH_PATTERN.test(item.phoneHash) &&
+    Number.isFinite(item.createdAt) && item.createdAt > 0 && Number.isFinite(item.expiresAt) && item.expiresAt > item.createdAt &&
+    Number.isInteger(item.attempts) && item.attempts >= 0 && item.attempts <= 1000 && typeof item.consumed === 'boolean' &&
+    (item.consumedAt === undefined || (Number.isFinite(item.consumedAt) && item.consumedAt > 0)) &&
+    (item.verified === undefined || typeof item.verified === 'boolean') &&
+    isOptString(item.userId, 128) && isOptHash(item.sessionHash) && isOptHash(item.ipHash) && isOptString(item.providerMessageId, 128));
+}
+
+export function isValidPhoneHistoryEntry(item) {
+  const keys = new Set(['at', 'action', 'oldPhoneMasked', 'newPhoneMasked', 'actorUserId', 'ip', 'challengeId', 'providerMessageId']);
+  return Boolean(item && typeof item === 'object' && Object.keys(item).every((key) => keys.has(key)) &&
+    Number.isFinite(item.at) && item.at > 0 && PHONE_ACTIONS.includes(item.action) &&
+    (item.oldPhoneMasked === null || (typeof item.oldPhoneMasked === 'string' && MASKED_PHONE_PATTERN.test(item.oldPhoneMasked))) &&
+    (item.newPhoneMasked === undefined || (typeof item.newPhoneMasked === 'string' && MASKED_PHONE_PATTERN.test(item.newPhoneMasked))) &&
+    isOptString(item.actorUserId, 128) && typeof item.ip === 'string' && item.ip.length > 0 && item.ip.length <= 128 &&
+    isOptString(item.challengeId, 64) && isOptString(item.providerMessageId, 128));
+}
+
+export function recordPhoneChange(user, { phone, action, actorUserId, ip, challengeId, providerMessageId }) {
+  const now = Date.now();
+  const oldPhoneMasked = user.phoneMasked || null;
+  const nextMasked = phone ? maskPhone(phone) : null;
+  const entry = {
+    at: now,
+    action,
+    oldPhoneMasked,
+    ...(nextMasked ? { newPhoneMasked: nextMasked } : {}),
+    actorUserId: String(actorUserId),
+    ip: String(ip || 'unknown').slice(0, 128),
+    ...(challengeId ? { challengeId } : {}),
+    ...(providerMessageId ? { providerMessageId } : {}),
+  };
+  user.phoneHistory = [...(Array.isArray(user.phoneHistory) ? user.phoneHistory : []), entry].slice(-20);
+  if (phone) {
+    user.phoneEnc = encryptPhone(phone);
+    user.phoneHash = hashPhone(phone);
+    user.phoneMasked = nextMasked;
+    user.phoneBoundAt = now;
+    user.phoneBindingId = randomUUID();
+  } else {
+    delete user.phoneEnc;
+    delete user.phoneHash;
+    delete user.phoneMasked;
+    delete user.phoneBoundAt;
+    delete user.phoneBindingId;
+  }
+  return { oldPhoneMasked, newPhoneMasked: nextMasked };
 }
 
 function cstDayStart(now = Date.now()) {
@@ -122,12 +198,23 @@ export function checkSmsSendRate(state, { phoneHash, ipHash }) {
   return null;
 }
 
-export function phoneCheckAttempts(state, phoneHash) {
+export function suffixCheckLocked(state, nameHash, ipHash) {
   const cutoff = Date.now() - PHONE_CHECK_WINDOW_MS;
-  return (state.smsLog || []).filter((item) => item.type === 'attempt' && item.phoneHash === phoneHash && item.t >= cutoff).length;
+  return (state.smsLog || []).filter((item) => item.type === 'attempt' && item.kind === 'suffix' &&
+    item.nameHash === nameHash && item.ipHash === ipHash && item.t >= cutoff).length >= SUFFIX_CHECK_MAX_FAILS;
 }
 
-export const smsCheckLocked = (state, phoneHash) => phoneCheckAttempts(state, phoneHash) >= PHONE_CHECK_MAX_FAILS;
+export function consumeSmsGuard(state, { ipHash }) {
+  const now = Date.now();
+  const guards = (Array.isArray(state.smsLog) ? state.smsLog : []).filter((item) => item.type === 'guard' && item.ipHash === ipHash);
+  const hitInfo = (windowMs, limit) => {
+    const hits = guards.filter((item) => item.t >= now - windowMs).sort((a, b) => a.t - b.t);
+    return hits.length >= limit ? Math.max(1, Math.ceil((hits[0].t + windowMs - now) / 1000)) : 0;
+  };
+  const retryAfter = hitInfo(60_000, 10) || hitInfo(900_000, 40);
+  state.smsLog.push({ id: randomUUID(), t: now, type: 'guard', ipHash });
+  return retryAfter ? { status: 429, code: 'RATE_LIMITED', message: '操作过于频繁，请稍后再试', retryAfter } : null;
+}
 
 let clients = null;
 function getClients(HttpError) {
@@ -149,7 +236,8 @@ function getClients(HttpError) {
 }
 
 export function smsFeatureStatus() {
-  const enabled = Boolean(process.env.SMS_ALIYUN_AK_ID && process.env.SMS_ALIYUN_AK_SECRET && process.env.CAPTCHA_SCENE_ID);
+  const enabled = Boolean(process.env.SMS_ALIYUN_AK_ID && process.env.SMS_ALIYUN_AK_SECRET &&
+    process.env.CAPTCHA_SCENE_ID && process.env.CAPTCHA_PREFIX);
   return {
     smsEnabled: enabled,
     captcha: {
@@ -184,9 +272,10 @@ export function makeHttpHelpers(HttpError) {
     return true;
   };
 
-  const sendSmsCode = async (phone, purpose) => {
+  const sendSmsCode = async (phone, purpose, outId) => {
     const templateCode = SMS_TEMPLATES[purpose];
-    if (!templateCode) throw new HttpError(400, 'INVALID_PURPOSE', '短信用途不支持');
+    const schemeName = SMS_SCHEMES[purpose];
+    if (!templateCode || !schemeName) throw new HttpError(400, 'INVALID_PURPOSE', '短信用途不支持');
     const { dypns, runtime } = getClients(HttpError);
     let body;
     try {
@@ -195,6 +284,8 @@ export function makeHttpHelpers(HttpError) {
         countryCode: '86',
         signName: SMS_SIGN_NAME,
         templateCode,
+        schemeName,
+        ...(outId ? { outId } : {}),
         templateParam: JSON.stringify({ code: '##code##', min: String(SMS_VALID_MINUTES) }),
         codeLength: 6,
         codeType: 1,
@@ -209,23 +300,40 @@ export function makeHttpHelpers(HttpError) {
       console.warn(`[sms] send error code=${code}`);
       return mapSmsError(code, HttpError);
     }
-    if (body?.code === 'OK' && body?.success) return true;
+    if (body?.code === 'OK' && body?.success) {
+      const model = body.model || body.Model || {};
+      return { messageId: String(model.bizId || body.bizId || body.requestId || '').slice(0, 128) };
+    }
     return mapSmsError(body?.code || 'UNKNOWN', HttpError);
   };
 
-  const checkSmsCode = async (phone, code) => {
-    if (!isValidSmsCode(code)) return false;
+  const checkSmsCode = async (phone, code, purpose, outId) => {
+    if (!isValidSmsCode(code) || !SMS_SCHEMES[purpose]) return false;
     const { dypns, runtime } = getClients(HttpError);
     try {
       const res = await dypns.checkSmsVerifyCodeWithOptions(new CheckSmsVerifyCodeRequest({
         phoneNumber: phone,
         countryCode: '86',
+        schemeName: SMS_SCHEMES[purpose],
+        ...(outId ? { outId } : {}),
         verifyCode: code.trim(),
       }), runtime);
-      const model = res?.body?.model || res?.body?.Model;
+      const body = res?.body || {};
+      const model = body.model || body.Model;
+      if (body.code && body.code !== 'OK') {
+        if (body.code === 'FREQUENCY_FAIL' || body.code === 'BUSINESS_LIMIT_CONTROL') {
+          throw new HttpError(429, 'SMS_CHECK_LIMITED', '核验请求过于频繁，请稍后再试');
+        }
+        throw new HttpError(503, 'SMS_CHECK_UNAVAILABLE', '短信核验暂时不可用，请稍后重试');
+      }
+      if (model?.outId && outId && model.outId !== outId) return false;
       return model?.verifyResult === 'PASS';
     } catch (error) {
+      if (error instanceof HttpError) throw error;
       const codeValue = error?.data?.Code || error?.data?.code || error?.code || '';
+      if (codeValue === 'FREQUENCY_FAIL' || codeValue === 'BUSINESS_LIMIT_CONTROL') {
+        throw new HttpError(429, 'SMS_CHECK_LIMITED', '核验请求过于频繁，请稍后再试');
+      }
       if (codeValue === 'isv.ValidateFail' || error?.statusCode === 400 || error?.statusCode === 404) return false;
       console.warn(`[sms] check error code=${codeValue || 'NETWORK'}`);
       throw new HttpError(503, 'SMS_CHECK_UNAVAILABLE', '短信核验暂时不可用，请稍后重试');

@@ -120,11 +120,18 @@ export function createProfileCenter({
       </div>
       <form class="auth-profile-panel auth-profile-form" role="tabpanel" id="auth-panel-phone" aria-labelledby="auth-tab-phone" data-profile-panel="phone" data-phone-form novalidate hidden>
         <p class="auth-profile-help" data-phone-current>尚未绑定手机号。</p>
-        <label>手机号<input name="phone" type="tel" required maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="11 位大陆手机号"></label>
-        <button type="button" class="auth-profile-action" data-phone-send>发送短信验证码</button>
-        <label>短信验证码<input name="smsCode" type="text" required maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字验证码"></label>
-        <button class="auth-profile-action" type="submit">绑定 / 更换手机号</button>
-        <p class="auth-profile-help">手机号加密保存，仅用于忘记密码时短信找回；一个手机号只能绑定一个账号。</p>
+        <div data-old-phone-fields hidden>
+          <p class="auth-profile-help">换绑前请先验证原绑定手机号：</p>
+          <button type="button" class="auth-profile-action" data-old-phone-send>获取原手机号验证码</button>
+          <label>原手机号验证码<input name="oldSmsCode" type="text" maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字验证码"></label>
+        </div>
+        <label>新手机号<input name="phone" type="tel" required maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="11 位大陆手机号"></label>
+        <button type="button" class="auth-profile-action" data-phone-send>获取新手机号验证码</button>
+        <label>新手机号验证码<input name="smsCode" type="text" required maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字验证码"></label>
+        <label>当前密码<input name="currentPassword" type="password" required minlength="6" maxlength="64" autocomplete="current-password"></label>
+        <label data-phone-totp-field hidden>动态码或恢复码<input name="totpCode" type="text" maxlength="25" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="6 位动态码或恢复码"></label>
+        <button class="auth-profile-action" type="submit">验证并绑定 / 更换手机号</button>
+        <p class="auth-profile-help">绑定或换绑需验证当前密码；换绑还需验证原手机号，启用动态验证后还需动态码。成功后其他登录会话会被退出。原手机号已丢失无法收码时，请联系管理员解绑。</p>
         <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
       </form>
       <div class="auth-session-menu-actions"><button type="button" data-session-cancel>返回</button><button type="button" data-session-logout>退出登录</button></div>
@@ -146,8 +153,14 @@ export function createProfileCenter({
   const passwordForm = aside.querySelector('[data-profile-panel="password"]');
   const phoneForm = aside.querySelector('[data-phone-form]');
   const phoneSendButton = phoneForm.querySelector('[data-phone-send]');
-  const phoneCooldown = createSmsCooldown(phoneSendButton, '发送短信验证码');
-  signal.addEventListener('abort', () => phoneCooldown.stop(), { once: true });
+  const oldPhoneSendButton = phoneForm.querySelector('[data-old-phone-send]');
+  const oldPhoneFields = phoneForm.querySelector('[data-old-phone-fields]');
+  const phoneTotpField = phoneForm.querySelector('[data-phone-totp-field]');
+  const phoneCooldown = createSmsCooldown(phoneSendButton, '获取新手机号验证码');
+  const oldPhoneCooldown = createSmsCooldown(oldPhoneSendButton, '获取原手机号验证码');
+  let bindChallengeId = null;
+  let oldChallengeId = null;
+  signal.addEventListener('abort', () => { phoneCooldown.stop(); oldPhoneCooldown.stop(); }, { once: true });
   const groupSwitchForm = aside.querySelector('[data-group-switch-form]');
   const groupJoinForm = aside.querySelector('[data-group-join-form]');
   let groupSignature = '';
@@ -228,6 +241,8 @@ export function createProfileCenter({
     phoneForm.querySelector('[data-phone-current]').textContent = current.phoneMasked
       ? `当前已绑定手机号：${current.phoneMasked}`
       : '尚未绑定手机号，绑定后可在忘记密码时通过短信自助找回。';
+    oldPhoneFields.hidden = !current.phoneMasked;
+    phoneTotpField.hidden = !current.totpEnabled;
   }
 
   function setConnection(state) {
@@ -476,10 +491,13 @@ export function createProfileCenter({
       return;
     }
     phoneSendButton.disabled = true;
+    setStatus(phoneForm);
     try {
       const result = await onSendSmsWithCaptcha({ purpose: 'bind', phone });
+      if (!result?.challengeId) throw new Error('发码响应缺少验证凭证，请重新获取。');
+      bindChallengeId = result.challengeId;
       phoneCooldown.start(result?.interval || 60);
-      setStatus(phoneForm, `验证码已发送至 ${result?.maskedPhone || phone.slice(0, 3) + '****' + phone.slice(-4)}，5 分钟内有效。`, 'success');
+      setStatus(phoneForm, `验证码已发送至 ${result.maskedPhone || '新手机号'}，5 分钟内有效。`, 'success');
     } catch (error) {
       phoneSendButton.disabled = false;
       phoneCooldown.sync();
@@ -487,20 +505,67 @@ export function createProfileCenter({
     }
   }, { signal });
 
+  oldPhoneSendButton.addEventListener('click', async () => {
+    if (!onSendSmsWithCaptcha) {
+      setStatus(phoneForm, '短信服务暂未开放。');
+      return;
+    }
+    oldPhoneSendButton.disabled = true;
+    setStatus(phoneForm);
+    try {
+      const result = await onSendSmsWithCaptcha({ purpose: 'bind_old' });
+      if (!result?.challengeId) throw new Error('发码响应缺少验证凭证，请重新获取。');
+      oldChallengeId = result.challengeId;
+      oldPhoneCooldown.start(result?.interval || 60);
+      setStatus(phoneForm, `原手机号验证码已发送至 ${result.maskedPhone || '原绑定手机'}，5 分钟内有效。`, 'success');
+    } catch (error) {
+      oldPhoneSendButton.disabled = false;
+      oldPhoneCooldown.sync();
+      setStatus(phoneForm, error.message || '发送失败，请稍后重试。');
+    }
+  }, { signal });
+
+  phoneForm.elements.phone.addEventListener('input', () => { bindChallengeId = null; }, { signal });
+
   phoneForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const phone = phoneForm.elements.phone.value.trim();
     const smsCode = phoneForm.elements.smsCode.value.trim();
-    if (!/^1[3-9]\d{9}$/.test(phone) || !/^\d{6}$/.test(smsCode)) {
-      setStatus(phoneForm, '请填写正确的手机号和 6 位数字验证码。');
+    const currentPassword = phoneForm.elements.currentPassword.value;
+    const oldSmsCode = phoneForm.elements.oldSmsCode.value.trim();
+    const totpCode = phoneForm.elements.totpCode.value.trim();
+    if (!/^1[3-9]\d{9}$/.test(phone) || !/^\d{6}$/.test(smsCode) || !bindChallengeId) {
+      setStatus(phoneForm, '请填写正确的新手机号，并先获取新手机号短信验证码。');
+      return;
+    }
+    if (current?.phoneMasked && (!/^\d{6}$/.test(oldSmsCode) || !oldChallengeId)) {
+      setStatus(phoneForm, '换绑前请获取并填写原手机号收到的 6 位验证码。');
+      return;
+    }
+    if (!currentPassword) {
+      setStatus(phoneForm, '请输入当前密码以确认本人操作。');
+      focus(phoneForm.elements.currentPassword);
+      return;
+    }
+    if (current?.totpEnabled && !totpCode) {
+      setStatus(phoneForm, '已启用动态验证，请输入动态码或恢复码。');
+      focus(phoneForm.elements.totpCode);
       return;
     }
     runForm(phoneForm, async () => {
-      const next = await onBindPhone({ phone, smsCode });
+      const next = await onBindPhone({
+        phone, smsCode, challengeId: bindChallengeId, currentPassword,
+        ...(current?.phoneMasked ? { oldSmsCode, oldChallengeId } : {}),
+        ...(current?.totpEnabled ? { totpCode } : {}),
+      });
       phoneForm.reset();
+      bindChallengeId = null;
+      oldChallengeId = null;
+      phoneCooldown.stop();
+      oldPhoneCooldown.stop();
       setSession(next);
-      setStatus(phoneForm, '手机号已绑定，之后可在忘记密码时使用短信找回。', 'success');
-    }).then(() => phoneCooldown.sync());
+      setStatus(phoneForm, '手机号已更新，其他登录会话已退出，短信找回绑定已生效。', 'success');
+    }).then(() => { phoneCooldown.sync(); oldPhoneCooldown.sync(); });
   }, { signal });
 
   totpStartForm.addEventListener('submit', async (event) => {

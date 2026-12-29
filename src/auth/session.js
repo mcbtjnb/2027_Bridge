@@ -330,7 +330,8 @@ export function createCardSession({
   }
 
   async function sendSmsCode(details) {
-    return (await request('/api/sms/send', { method: 'POST', body: details, authenticated: false, timeout: 20000 })).data;
+    const needsAuth = details?.purpose === 'bind' || details?.purpose === 'bind_old';
+    return (await request('/api/sms/send', { method: 'POST', body: details, authenticated: needsAuth, timeout: 20000 })).data;
   }
 
   async function resetPasswordBySms(details) {
@@ -425,6 +426,10 @@ export function createCardSession({
 
   async function deleteAdminUser({ userId, confirmName }) {
     return (await request('/api/admin/users', { method: 'DELETE', body: { userId, confirmName } })).data;
+  }
+
+  async function clearAdminUserPhone({ userId, confirmName }) {
+    return (await request('/api/admin/users/phone', { method: 'DELETE', body: { userId, confirmName } })).data;
   }
 
   async function rotateAdminInvite({ userId, groupId }) {
@@ -674,6 +679,7 @@ export function createCardSession({
     removeAdminMember,
     resetAdminUserPassword,
     deleteAdminUser,
+    clearAdminUserPhone,
     rotateAdminInvite,
     deleteAdminCard,
     switchGroup,

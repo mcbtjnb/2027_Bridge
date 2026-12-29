@@ -215,6 +215,8 @@ export function createAuthUI({
   let hideTimer = null;
   let submitSequence = 0;
   let descriptionAnimation = null;
+  let regChallengeId = null;
+  let resetChallengeId = null;
 
   function activeForm() { return forms[mode]; }
   function activeSubmit() { return activeForm().querySelector('.auth-submit'); }
@@ -311,6 +313,7 @@ export function createAuthUI({
     smsRecoveryPanel.hidden = true;
     smsRecoveryToggle.textContent = '不用 QQ？试试手机号短信自助找回（消耗短信）';
     forms.recovery.reset();
+    resetChallengeId = null;
   }
 
   function setMode(next, message = '', messageType = 'error') {
@@ -344,6 +347,7 @@ export function createAuthUI({
     forms.register.reset();
     regCooldown.stop();
     resetCooldown.stop();
+    regChallengeId = null;
     resetReveal(forms.login);
     resetReveal(forms.register);
     setMode('login', message, messageType);
@@ -408,6 +412,8 @@ export function createAuthUI({
     setMessage();
     try {
       const result = await smsFlow.send({ purpose: 'register', phone, inviteCode });
+      if (!result?.challengeId) throw new Error('发码响应缺少验证凭证，请重新获取。');
+      regChallengeId = result.challengeId;
       regCooldown.start(result?.interval || 60);
       setMessage(`验证码已发送至 ${result?.maskedPhone || phone}，5 分钟内有效，请注意查收。`, 'success');
     } catch (error) {
@@ -435,6 +441,8 @@ export function createAuthUI({
     setMessage();
     try {
       const result = await smsFlow.send({ purpose: 'reset', displayName, phoneSuffix });
+      if (!result?.challengeId) throw new Error('发码响应缺少验证凭证，请重新获取。');
+      resetChallengeId = result.challengeId;
       resetCooldown.start(result?.interval || 60);
       setMessage('验证码已发送至该账号绑定的手机号，5 分钟内有效，请注意查收。', 'success');
     } catch (error) {
@@ -454,6 +462,11 @@ export function createAuthUI({
     if (!displayName || !/^\d{6}$/.test(smsCode)) {
       setMessage('请填写用户名和 6 位数字短信验证码。');
       focus(!displayName ? forms.recovery.elements.displayName : forms.recovery.elements.smsCode);
+      return;
+    }
+    if (!resetChallengeId) {
+      setMessage('请先点击「获取验证码」完成人机验证并获取短信验证码。');
+      focus(resetSendButton);
       return;
     }
     if (!passwordIsStrong(password)) {
@@ -476,7 +489,7 @@ export function createAuthUI({
     forms.recovery.querySelector('[data-reset-submit-label]').textContent = '正在重置';
     setMessage();
     try {
-      await onResetPassword({ displayName, smsCode, password, confirmPassword });
+      await onResetPassword({ displayName, smsCode, password, confirmPassword, challengeId: resetChallengeId });
       resetCooldown.stop();
       showLogin({ displayName }, '密码已重置，请使用新密码登录。若开启过动态口令，登录仍需验证动态码。', 'success');
     } catch (error) {
@@ -571,11 +584,16 @@ export function createAuthUI({
       focus(fields.register.smsCode);
       return;
     }
+    if (!regChallengeId) {
+      setMessage('请先点击「获取验证码」获取短信验证码。');
+      focus(regSendButton);
+      return;
+    }
     const sequence = ++submitSequence;
     setMessage();
     setPending(true, '正在注册');
     try {
-      await onRegister({ inviteCode, displayName, password, confirmPassword, phone, smsCode });
+      await onRegister({ inviteCode, displayName, password, confirmPassword, phone, smsCode, challengeId: regChallengeId });
       if (sequence !== submitSequence) return;
       showLogin({ displayName }, '注册成功，请使用用户名和密码登录。', 'success');
     } catch (error) {
@@ -595,6 +613,8 @@ export function createAuthUI({
   gate.addEventListener('input', (event) => {
     setMessage();
     if (event.target === fields.register.inviteCode) event.target.value = formatInviteInput(event.target.value);
+    if (event.target === fields.register.phone) regChallengeId = null;
+    if (event.target === forms.recovery.elements.phoneSuffix || event.target === forms.recovery.elements.displayName) resetChallengeId = null;
     if (event.target === fields.register.newPassword) updatePasswordRules();
     if (event.target === forms.recovery.elements.newPassword) {
       for (const rule of PASSWORD_RULES) {

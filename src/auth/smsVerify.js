@@ -146,6 +146,7 @@ export function createSmsCooldown(button, defaultLabel = '获取验证码') {
       timer = null;
       until = 0;
       button.textContent = defaultLabel;
+      button.disabled = false;
     }
   }
   return {

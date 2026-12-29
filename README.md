@@ -358,10 +358,10 @@ Authorization: Bearer <token>
 | 方法与路径 | 功能 | 成功响应 |
 | --- | --- | --- |
 | `GET /api/auth-config` | 返回前端人机验证初始化所需的公开参数（`sceneId`、`prefix`）与短信开关 | `200 {smsEnabled, captcha:{enabled, sceneId, prefix}}` |
-| `POST /api/sms/send` | 使用 `{purpose:'register'|'reset'|'bind', captchaVerifyParam, ...}` 发码：服务端先验人机验证票据，再限频与校验邀请码/手机号状态（`reset` 还需传 `phoneSuffix` 手机号后四位比对），最后调阿里云短信认证发 6 位码 | `200 {sent:true, interval, validMinutes, maskedPhone?}`（`reset` 不返回任何手机号数字） |
-| `POST /api/password/reset` | 使用 `{displayName, smsCode, password, confirmPassword}` 凭绑定手机短信验证码自助重置密码（需通过 6 位码与强度规则校验） | `200 {ok:true}`，全部旧会话失效 |
-| `PUT /api/profile/phone` | 登录用户使用 `{phone, smsCode}` 绑定或更换自己的手机号 | 最新会话资料（含 `phoneMasked`） |
-| `POST /api/register` | 使用 `{inviteCode, displayName, password, confirmPassword, phone, smsCode}` 注册：除邀请码外还须通过手机号 6 位短信验证码核验，手机号全站唯一绑定并加密存储（邀请码须在 30 天有效期内） | `201 {user, group}`，不返回 token |
+| `POST /api/sms/send` | 发码 `{purpose, captchaVerifyParam, ...}`：`register` 传 `phone`+`inviteCode`；`reset` 传 `displayName`+`phoneSuffix`；`bind` 传 `phone` 且须登录；`bind_old` 仅发本人已绑手机号且须登录。先验人机验证，再在存储事务内原子限频、校验并预写 `challenge`（绑定 `purpose`、`phoneHash`、`userId`/`sessionHash`），最后按用途专属 `SchemeName` 调阿里云发码并返回 `challengeId` | `200 {sent:true, interval, validMinutes, challengeId, maskedPhone?}`（`reset` 不返回手机号任何数字；`reset` 对账号不存在/未绑定/后四位错统一 403 `RESET_SEND_UNAVAILABLE`） |
+| `POST /api/password/reset` | 使用 `{displayName, smsCode, challengeId, password, confirmPassword}` 自助重置密码：challenge 校验 `purpose=reset` 且归属该用户，尝试次数在调服务商前事务内原子预占（单 challenge 上限 5 次，存储失败 fail-closed） | `200 {ok:true}`，全部旧会话失效；账号不存在/未绑定/挑战无效/验证码错统一 403 `RESET_VERIFY_FAILED` |
+| `PUT /api/profile/phone` | 登录用户换绑/绑定 `{phone, smsCode, challengeId, currentPassword, oldSmsCode?, oldChallengeId?, totpCode?}`：必须验证当前密码；原已有手机号须再验证原手机号（`bind_old` 挑战绑定当前会话）；启用 TOTP 还须动态码或恢复码；`bind` 挑战绑定当前用户与会话 | 最新会话资料（含 `phoneMasked`）；成功后注销该用户除当前会话外的全部其他会话并写完整审计与 `phoneHistory` |
+| `POST /api/register` | 使用 `{inviteCode, displayName, password, confirmPassword, phone, smsCode, challengeId}` 注册：除邀请码外还须原子消费匹配该手机号与 `register` 用途的已验证 challenge，手机号全站唯一绑定并加密存储 | `201 {user, group}`，不返回 token |
 | `POST /api/session` | 使用 `{displayName, password}` 登录；多分组时传 `{preAuthToken, groupId}` 选组，启用 TOTP 时同时传 `code` | 完整会话 `{token, user, group, groups, isAdmin, inviteCode, inviteExpiresAt, totpEnabled, cards}`，或 `{mfaRequired:true}` / `{groupSelectionRequired:true}` 与 `preAuthToken` |
 | `GET /api/session` | 恢复会话并获取当前邀请码 | `{user, group, inviteCode, inviteExpiresAt, cards}` |
 | `DELETE /api/session` | 注销当前 token | `204` |
@@ -379,9 +379,10 @@ Authorization: Bearer <token>
 | `GET /api/admin/groups` | 管理员列出有效组与墓碑组及成员、贺卡数量 | `{groups,deletedGroups}` |
 | `PATCH /api/admin/groups` | 使用 `{groupId,name}` 修改分组名称 | `{renamed:true,group}` |
 | `DELETE /api/admin/groups` | 使用 `{groupId,confirmName}` 软删除分组并保留墓碑历史 | `{deleted:true,groupId}`；唯一有效分组及仍有单组成员时拒绝 |
-| `GET /api/admin/group?groupId=...` | 读取指定有效组或墓碑组的成员、全部贺卡、邀请历史和操作审计 | `{group,members,cards,invitations,audit}` |
+| `GET /api/admin/group?groupId=...` | 读取指定有效组或墓碑组的成员（含 `phoneMasked`、`phoneBoundAt` 脱敏手机信息）、全部贺卡、邀请历史和操作审计 | `{group,members,cards,invitations,audit}` |
 | `DELETE /api/admin/members` | 使用 `{userId,groupId}` 将成员移出分组 | `{removed:true}`；不能移除唯一分组 |
 | `PUT /api/admin/users/password` | 使用 `{userId,password,confirmPassword}` 重置成员密码 | `{reset:true}`；清除其会话与 TOTP |
+| `DELETE /api/admin/users/phone` | 管理员使用 `{userId,confirmName}` 清除成员手机号绑定（用于号码丢失、号码回收或被恶意换绑后的恢复） | `{removed:true}`（未绑定则 `{removed:false}`）；作废相关未完成短信挑战并写 `phone_unbind` 审计 |
 | `DELETE /api/admin/users` | 使用 `{userId,confirmName}` 删除账号 | `{deleted:true}`；贺卡作者快照保留 |
 | `POST /api/admin/invites` | 使用 `{userId,groupId}` 轮换该成员在指定组的邀请码 | `{inviteCode,inviteExpiresAt}` |
 | `DELETE /api/admin/cards` | 管理员使用 `{cardId,groupId}` 软删除指定分组贺卡，保留作者与撤卡人 | `{deleted:true,cardId,groupId}`；非管理员为 `403` |
@@ -448,7 +449,7 @@ bridge/data/river-post.json
 Node 服务本身只提供 HTTP，默认绑定 `127.0.0.1`。公网部署的安全边界划分如下：
 
 1. **TLS 与网络隔离**：HTTPS 证书、TLS 版本和加密套件由反向代理（nginx、Caddy 等）终止；Node 只监听 `127.0.0.1`（或仅限受信回源的内网地址）。防火墙/安全组必须阻断外部对源站端口的直接连接，防止绕过代理上的限流、TLS 与访问控制（S-09/S-08 的残余风险主要靠入口隔离与边缘限流控制）。
-2. **同源转发与路径语义**：代理把静态请求与 `/api` 转发到同一个 Node 服务（同源，无跨域 CORS）。转发路径应与后端路由语义一致：避免对 `/api` 做会改变匹配规则的二次解码/改写；若代理只做字面 `/api/` 限流，应同时拒绝或规范化编码分隔符等异常 API 路径，防止绕过代理层限流规则。只有部署在受信 HTTPS 反向代理后时才设置 `TRUST_PROXY=1`，使应用接受代理传入的 `X-Forwarded-Proto`；默认及源站直连时必须保持未设置，应用会忽略客户端伪造的该头。
+2. **同源转发与路径语义**：代理把静态请求与 `/api` 转发到同一个 Node 服务（同源，无跨域 CORS）。转发路径应与后端路由语义一致：避免对 `/api` 做会改变匹配规则的二次解码/改写；若代理只做字面 `/api/` 限流，应同时拒绝或规范化编码分隔符等异常 API 路径，防止绕过代理层限流规则。只有部署在受信 HTTPS 反向代理后时才设置 `TRUST_PROXY=1`：此时 `clientIp()` 取 `X-Forwarded-For` 中**最右一个合法 IP**（阿里云 FC 网关实测会把真实访客 IP 追加在 XFF 最右，客户端自填的左侧 XFF 或 `X-Real-IP` 不会被采信），且 TCP 层的单 `remoteAddress` 连接数上限不再按网关 IP 误限全站；同时应用接受代理传入的 `X-Forwarded-Proto`。默认及源站直连时必须保持未设置，应用会忽略客户端伪造的转发头。
 3. **SSE 长连接**：`/api/events` 是长连接。代理需关闭响应缓冲、放宽读取超时并转发心跳（服务端每 20 秒发送一次心跳）。应用响应已带 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-transform`。
 4. **安全响应头分工**：应用已为 API、SSE 和静态响应设置 CSP、`frame-ancestors`/`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、COOP/CORP 与 `X-Content-Type-Options: nosniff`，API 另设 `Cache-Control: no-store`。反代可以统一复核这些头，避免重复设置造成继承或覆盖差异。
 5. **HSTS 边界**：`Strict-Transport-Security` 由 HTTPS 反代下发，浏览器会忽略 HTTP 响应中的 HSTS，IP 字面量地址（如 `127.0.0.1` 或服务器公网 IP）也不适用 HSTS 升级。必须在 HTTPS 证书、跳转和子域名全部验证无误后再启用 HSTS（`max-age` 逐步调大，谨慎加 `includeSubDomains`），不要在仅 HTTP 的内网环境依赖 HSTS。

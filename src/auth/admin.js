@@ -18,6 +18,9 @@ const AUDIT_EVENT_LABELS = {
   user_delete: '删除账号',
   member_remove: '移出成员',
   password_reset: '重置密码',
+  password_reset_sms: '短信找回重置密码',
+  phone_bind: '绑定/换绑手机号',
+  phone_unbind: '管理员解绑手机号',
   invite_rotate: '轮换邀请码',
 };
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -633,6 +636,8 @@ export function createAdminPanel({
         metaField('默认分组', groupNameOf(member.defaultGroupId)),
         metaField('所属分组数', `${member.membershipCount ?? '—'} 个`),
         metaField('注册时间', member.createdAt ? formatTime(member.createdAt) : '—'),
+        metaField('绑定手机', member.phoneMasked || '未绑定'),
+        metaField('手机绑定时间', member.phoneBoundAt ? formatTime(member.phoneBoundAt) : '—'),
       );
       item.append(head, meta);
 
@@ -720,7 +725,31 @@ export function createAdminPanel({
       deleteBtn.classList.add('admin-btn-danger');
       inviteBtn.classList.add('admin-btn-quiet');
       passwordBtn.classList.add('admin-btn-quiet');
-      actions.append(inviteBtn, passwordBtn, removeBtn, deleteBtn);
+      const memberActions = [inviteBtn, passwordBtn];
+      if (member.phoneMasked) {
+        const unbindPhoneBtn = actionButton('解绑手机', () => {
+          mountConfirm(slot, buildConfirmBox({
+            title: `解除「${member.name}」的手机号绑定？`,
+            description: `当前绑定：${member.phoneMasked}。解绑后该号码不能再用于短信找回，相关未完成的短信验证会作废，历史绑定记录保留在审计中。请输入完整用户名确认。`,
+            confirmLabel: '确认解绑手机号',
+            inputLabel: '输入完整用户名',
+            confirmValue: member.name,
+            onConfirm: (value, showError) => {
+              if (!value.trim()) { showError('请输入完整用户名。'); return; }
+              runMutation({
+                statusEl: membersStatus,
+                pendingText: `正在解绑「${member.name}」的手机号…`,
+                run: () => session.clearAdminUserPhone({ userId: member.id, confirmName: value }),
+                successText: `已解绑「${member.name}」的手机号（${member.phoneMasked}）。`,
+              });
+            },
+          }));
+        });
+        unbindPhoneBtn.classList.add('admin-btn-quiet');
+        memberActions.push(unbindPhoneBtn);
+      }
+      memberActions.push(removeBtn, deleteBtn);
+      actions.append(...memberActions);
       item.append(actions, slot);
       membersList.append(item);
     });
@@ -861,6 +890,11 @@ export function createAdminPanel({
       if (entry.fromName != null || entry.toName != null) {
         meta.append(metaField('名称变更', `${entry.fromName || '—'} → ${entry.toName || '—'}`));
       }
+      if (entry.oldPhoneMasked || entry.newPhoneMasked) {
+        meta.append(metaField('手机号变更', `${entry.oldPhoneMasked || '未绑定'} → ${entry.newPhoneMasked || '已解绑'}`));
+      }
+      if (entry.challengeId) meta.append(metaField('挑战 ID', String(entry.challengeId)));
+      if (entry.providerMessageId) meta.append(metaField('服务商消息 ID', String(entry.providerMessageId)));
       meta.append(metaField('时间', formatTime(entry.at)));
       if (entry.sessionHash) meta.append(metaField('会话指纹', shortHash(entry.sessionHash)));
       if (entry.ip) meta.append(metaField('来源 IP', entry.ip));

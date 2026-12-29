@@ -4,7 +4,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
-import { pruneSmsLog, isValidSmsLogEntry } from './sms.js';
+import { pruneSmsLog, isValidSmsLogEntry, isValidSmsChallenge, isValidPhoneHistoryEntry } from './sms.js';
 
 const BRIDGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scryptAsync = promisify(scrypt);
@@ -137,7 +137,7 @@ function isValidIsoDate(value) {
 }
 
 function emptyState() {
-  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [], smsLog: [] };
+  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [], smsLog: [], smsChallenges: [] };
 }
 
 function pruneDraftSessions(draft) {
@@ -277,6 +277,13 @@ function checkUsers(users, groupIds, version) {
       }
       phoneHashes.add(user.phoneHash);
     }
+    if (hasOwn(user, 'phoneBoundAt') && !isValidTimestamp(user.phoneBoundAt)) throw new Error('用户手机号绑定时间无效');
+    if (hasOwn(user, 'phoneBindingId') && (typeof user.phoneBindingId !== 'string' || !user.phoneBindingId || user.phoneBindingId.length > 64)) {
+      throw new Error('用户手机号绑定 ID 无效');
+    }
+    if (hasOwn(user, 'phoneHistory') && (!Array.isArray(user.phoneHistory) || user.phoneHistory.length > 20 || !user.phoneHistory.every(isValidPhoneHistoryEntry))) {
+      throw new Error('用户手机号历史记录无效');
+    }
     userIds.add(user.id);
     usersById.set(user.id, user);
   }
@@ -414,11 +421,12 @@ function checkIdempotency(records, groupIds, usersById, cardsByKey) {
 const AUDIT_EVENTS = new Set([
   'card_create', 'card_delete', 'group_create', 'group_rename', 'group_delete',
   'user_rename', 'user_delete', 'member_remove', 'password_reset', 'invite_rotate',
-  'password_reset_sms', 'phone_bind',
+  'password_reset_sms', 'phone_bind', 'phone_unbind',
 ]);
 const AUDIT_KEYS = new Set([
   'id', 'event', 'at', 'actorUserId', 'actorName', 'groupId', 'groupName',
   'targetUserId', 'targetUserName', 'cardId', 'sessionHash', 'ip', 'fromName', 'toName',
+  'oldPhoneMasked', 'newPhoneMasked', 'phoneAction', 'challengeId', 'providerMessageId',
 ]);
 
 function checkAuditLog(records) {
@@ -456,6 +464,20 @@ function checkAuditLog(records) {
     for (const key of ['fromName', 'toName']) {
       if (hasOwn(record, key) && (typeof record[key] !== 'string' || !record[key].trim() ||
           record[key].length > 64 || hasUnsafeDisplayCharacter(record[key]))) throw new Error('审计记录名称快照无效');
+    }
+    for (const key of ['oldPhoneMasked', 'newPhoneMasked']) {
+      if (hasOwn(record, key) && (typeof record[key] !== 'string' || !/^\d{3}\*{4}\d{4}$/.test(record[key]))) {
+        throw new Error('审计记录脱敏手机号无效');
+      }
+    }
+    if (hasOwn(record, 'phoneAction') && !['bind', 'rebind', 'admin_unbind'].includes(record.phoneAction)) {
+      throw new Error('审计记录手机号操作类型无效');
+    }
+    if (hasOwn(record, 'challengeId') && (typeof record.challengeId !== 'string' || !record.challengeId || record.challengeId.length > 64)) {
+      throw new Error('审计记录挑战 ID 无效');
+    }
+    if (hasOwn(record, 'providerMessageId') && (typeof record.providerMessageId !== 'string' || !record.providerMessageId || record.providerMessageId.length > 128)) {
+      throw new Error('审计记录服务商消息 ID 无效');
     }
     ids.add(record.id);
   }
@@ -508,6 +530,9 @@ function validateV4(data) {
   if (data.auditLog) checkAuditLog(data.auditLog);
   if (data.smsLog !== undefined && (!Array.isArray(data.smsLog) || data.smsLog.length > 6000 || !data.smsLog.every(isValidSmsLogEntry))) {
     throw new Error('短信安全计数记录无效');
+  }
+  if (data.smsChallenges !== undefined && (!Array.isArray(data.smsChallenges) || data.smsChallenges.length > 2500 || !data.smsChallenges.every(isValidSmsChallenge))) {
+    throw new Error('短信验证挑战记录无效');
   }
 }
 
@@ -603,6 +628,7 @@ function migrateData(data) {
   const loaded = structuredClone(data);
   if (!loaded.auditLog) loaded.auditLog = [];
   if (!Array.isArray(loaded.smsLog)) loaded.smsLog = [];
+  if (!Array.isArray(loaded.smsChallenges)) loaded.smsChallenges = [];
   pruneSmsLog(loaded);
   pruneDraftSessions(loaded);
   pruneIdempotency(loaded);
@@ -634,6 +660,7 @@ function processAlive(pid) {
 
 function completeRuntimeState(draft, previous) {
   if (!draft.auditLog) draft.auditLog = [];
+  if (!Array.isArray(draft.smsChallenges)) draft.smsChallenges = [];
   pruneSmsLog(draft);
   const previousUsers = new Map(previous.users.map((user) => [user.id, user]));
   const now = Date.now();
@@ -650,6 +677,11 @@ function completeRuntimeState(draft, previous) {
       groupInvites.push({ groupId, code: generateInviteCode(draft.users, draft.invitations), createdAt: now, expiresAt: now + INVITE_TTL_MS });
     }
     if (user.totpPending && now - user.totpPending.createdAt > 10 * 60 * 1000) delete user.totpPending;
+    if (user.phoneHash) {
+      if (!isValidTimestamp(user.phoneBoundAt)) user.phoneBoundAt = user.createdAt;
+      if (typeof user.phoneBindingId !== 'string' || !user.phoneBindingId) user.phoneBindingId = randomUUID();
+      if (!Array.isArray(user.phoneHistory)) user.phoneHistory = [];
+    }
     if (old && old.inviteCode !== user.inviteCode) {
       user.inviteCreatedAt = now;
       user.inviteExpiresAt = now + INVITE_TTL_MS;
