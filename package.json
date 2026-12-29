@@ -1,0 +1,21 @@
+{
+  "name": "ambassador-bridge-snow",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.js",
+    "dev:client": "vite",
+    "server": "node server.js --api-only --port 8787",
+    "build": "vite build",
+    "preview": "node server.js",
+    "start": "node server.js",
+    "users": "node scripts/users.js"
+  },
+  "dependencies": {
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "vite": "^6.3.0"
+  }
+}

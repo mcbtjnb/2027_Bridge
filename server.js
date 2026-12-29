@@ -1,0 +1,1365 @@
+import http from 'node:http';
+import { constants as FS_CONSTANTS, realpathSync } from 'node:fs';
+import { open, realpath, stat } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  Store,
+  PAPER_COLORS,
+  PAPER_PATTERNS,
+  isObject,
+  hasOwn,
+  normalizeName,
+  sha256,
+  isValidPassword,
+  passwordStrengthError,
+  hashPassword,
+  verifyPassword,
+  dummyVerifyPassword,
+  normalizeInviteCode,
+  isValidInviteCode,
+  formatInviteCode,
+  generateInviteCode,
+  resolveDataFile,
+} from './server/store.js';
+
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const MAX_BODY_BYTES = 16 * 1024;
+const MAX_CARDS = 200;
+const MAX_USERS = 1000;
+const MAX_INVITATIONS = 5000;
+const MAX_SESSIONS_PER_USER = 5;
+const MAX_SESSIONS = 2000;
+const MAX_SSE_PER_TOKEN = 2;
+const MAX_SSE_PER_USER = 5;
+const MAX_SSE_PER_IP = 20;
+const MAX_SSE = 200;
+const MAX_SSE_WRITABLE_BYTES = 512 * 1024;
+const MAX_CONNECTIONS_PER_IP = 50;
+const MAX_CONNECTIONS = 500;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const IDEMPOTENCY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const PERSISTENCE_FAILURE_TTL_MS = 60 * 1000;
+const SCRYPT_CONCURRENCY = 2;
+const SCRYPT_QUEUE_LIMIT = 32;
+
+const MIME_TYPES = new Map([
+  ['.html', 'text/html; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.mjs', 'text/javascript; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.svg', 'image/svg+xml'],
+  ['.webp', 'image/webp'],
+  ['.png', 'image/png'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.gif', 'image/gif'],
+  ['.ico', 'image/x-icon'],
+  ['.woff', 'font/woff'],
+  ['.woff2', 'font/woff2'],
+  ['.ttf', 'font/ttf'],
+  ['.otf', 'font/otf'],
+  ['.wasm', 'application/wasm'],
+  ['.txt', 'text/plain; charset=utf-8'],
+]);
+
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:",
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+class HttpError extends Error {
+  constructor(status, code, message, headers = {}) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.headers = headers;
+  }
+}
+
+class RateLimiter {
+  constructor() {
+    this.buckets = new Map();
+    this.operations = 0;
+  }
+
+  bucket(key) {
+    let bucket = this.buckets.get(key);
+    if (!bucket) {
+      bucket = { hits: [], failures: 0, blockedUntil: 0, touchedAt: Date.now() };
+      this.buckets.set(key, bucket);
+    }
+    bucket.touchedAt = Date.now();
+    return bucket;
+  }
+
+  prune() {
+    this.operations += 1;
+    if (this.operations % 1000 !== 0 && this.buckets.size <= 10000) return;
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const [key, bucket] of this.buckets) {
+      if (bucket.touchedAt < cutoff && bucket.blockedUntil < Date.now()) this.buckets.delete(key);
+    }
+    while (this.buckets.size > 10000) this.buckets.delete(this.buckets.keys().next().value);
+  }
+
+  consume(key, limit, windowMs) {
+    this.prune();
+    const now = Date.now();
+    const bucket = this.bucket(key);
+    if (bucket.blockedUntil > now) throw rateLimited(bucket.blockedUntil - now);
+    const hits = bucket.hits.filter((time) => time > now - windowMs);
+    if (hits.length >= limit) {
+      const retryMs = Math.max(250, hits[0] + windowMs - now);
+      bucket.blockedUntil = now + Math.min(retryMs, 2000);
+      throw rateLimited(retryMs);
+    }
+    hits.push(now);
+    bucket.hits = hits;
+  }
+
+  failure(key) {
+    const bucket = this.bucket(key);
+    bucket.failures += 1;
+    if (bucket.failures >= 3) {
+      const delay = Math.min(30000, 1000 * 2 ** (bucket.failures - 3));
+      bucket.blockedUntil = Math.max(bucket.blockedUntil, Date.now() + delay);
+    }
+  }
+
+  success(key) {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return;
+    bucket.failures = 0;
+    bucket.blockedUntil = 0;
+    bucket.touchedAt = Date.now();
+  }
+}
+
+function rateLimited(delayMs = 1000) {
+  return new HttpError(429, 'RATE_LIMITED', '请求过于频繁，请稍后重试', {
+    'Retry-After': String(Math.max(1, Math.ceil(delayMs / 1000))),
+  });
+}
+
+function badInput(message = '请求内容格式不正确') {
+  return new HttpError(400, 'INVALID_INPUT', message);
+}
+
+function methodNotAllowed(methods) {
+  return new HttpError(405, 'METHOD_NOT_ALLOWED', '请求方法不支持', { Allow: methods.join(', ') });
+}
+
+function clientIp(req) {
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function securityLog(event, result, req, userId) {
+  console.log(JSON.stringify({
+    time: new Date().toISOString(),
+    event,
+    result,
+    userId: userId || req.auditUserId || undefined,
+    ip: clientIp(req),
+  }));
+}
+
+function hasLoneSurrogate(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+function assertWellFormedStrings(value) {
+  if (typeof value === 'string') {
+    if (hasLoneSurrogate(value)) throw badInput('文本包含无效的 Unicode 字符');
+  } else if (Array.isArray(value)) {
+    for (const item of value) assertWellFormedStrings(item);
+  } else if (isObject(value)) {
+    for (const item of Object.values(value)) assertWellFormedStrings(item);
+  }
+}
+
+function validateDisplayName(value) {
+  if (!isObject(value) || typeof value.displayName !== 'string') throw badInput('用户名格式不正确');
+  if (/[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/.test(value.displayName) ||
+      hasLoneSurrogate(value.displayName)) {
+    throw badInput('用户名不能包含控制字符、双向控制字符或零宽字符');
+  }
+  const displayName = value.displayName.trim();
+  if (displayName.length < 1 || displayName.length > 20) throw badInput('用户名长度须为 1–20 字');
+  return displayName;
+}
+
+function validateSessionInput(value) {
+  const displayName = validateDisplayName(value);
+  if (!isValidPassword(value.password)) throw badInput('密码长度须为 6–64 字');
+  return { displayName, password: value.password };
+}
+
+function validateNewPassword(value) {
+  const strengthError = passwordStrengthError(value.password);
+  if (strengthError) throw new HttpError(400, 'WEAK_PASSWORD', strengthError);
+  if (typeof value.confirmPassword !== 'string' || value.password !== value.confirmPassword) {
+    throw new HttpError(400, 'PASSWORD_MISMATCH', '两次输入的密码不一致');
+  }
+}
+
+function validateRegistrationInput(value) {
+  const displayName = validateDisplayName(value);
+  validateNewPassword(value);
+  const inviteCode = normalizeInviteCode(value.inviteCode);
+  if (!isValidInviteCode(inviteCode)) throw badInput('邀请码格式不正确');
+  return { displayName, password: value.password, inviteCode };
+}
+
+function validatePaper(value) {
+  if (!isObject(value)) throw badInput('卡纸格式不正确');
+  const colorName = PAPER_COLORS.get(value.color);
+  const patternName = PAPER_PATTERNS.get(value.pattern);
+  if (!colorName || !patternName) throw badInput('卡纸颜色或花纹不受支持');
+  return { color: value.color, colorName, pattern: value.pattern, patternName };
+}
+
+const isValidClientId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(value);
+function extractClientId(value) {
+  if (!isObject(value) || !hasOwn(value, 'clientId')) return undefined;
+  if (!isValidClientId(value.clientId)) throw badInput('clientId 须为 8–80 位 ASCII 字母、数字、连字符或下划线');
+  return value.clientId;
+}
+
+function validateCardDraft(value) {
+  if (!isObject(value)) throw badInput('贺卡格式不正确');
+  const fields = {};
+  for (const [key, max, label] of [
+    ['recipient', 20, '收件人'],
+    ['subject', 40, '主题'],
+    ['body', 600, '正文'],
+  ]) {
+    if (typeof value[key] !== 'string') throw badInput(`${label}格式不正确`);
+    const text = value[key].trim();
+    if (text.length < 1 || text.length > max) throw badInput(`${label}长度须为 1–${max} 字`);
+    fields[key] = text;
+  }
+  if (typeof value.anonymous !== 'boolean') throw badInput('匿名选项必须是布尔值');
+  const authorName = value.anonymous ? '' : typeof value.authorName === 'string' ? value.authorName.trim() : '';
+  if (!value.anonymous && (authorName.length < 1 || authorName.length > 20)) throw badInput('署名长度须为 1–20 字');
+  const clientId = extractClientId(value);
+  return {
+    ...fields,
+    anonymous: value.anonymous,
+    ...(value.anonymous ? {} : { authorName }),
+    paper: validatePaper(value.paper),
+    ...(clientId !== undefined ? { clientId } : {}),
+  };
+}
+
+function publicCard(card) {
+  return {
+    id: card.id,
+    createdAt: card.createdAt,
+    recipient: card.recipient,
+    subject: card.subject,
+    body: card.body,
+    anonymous: card.anonymous,
+    ...(!card.anonymous && card.authorName ? { authorName: card.authorName } : {}),
+    paper: { ...card.paper },
+  };
+}
+
+function groupCards(state, groupId) {
+  return state.cards.filter((card) => card.groupId === groupId).map(publicCard);
+}
+
+function capGroupCards(cards, groupId) {
+  const latestIds = new Set(cards
+    .filter((card) => card.groupId === groupId)
+    .map((card, index) => ({ card, index }))
+    .sort((a, b) => Date.parse(b.card.createdAt) - Date.parse(a.card.createdAt) || a.index - b.index)
+    .slice(0, MAX_CARDS)
+    .map(({ card }) => card.id));
+  return cards.filter((card) => card.groupId !== groupId || latestIds.has(card.id));
+}
+
+function parseBearer(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  return match ? match[1] : null;
+}
+
+function credentialVersion(user) {
+  return JSON.stringify([user.salt, user.keyHash, user.kdf || null]);
+}
+
+function currentIdentity(state, tokenHash) {
+  const session = state.sessions.find((item) => item.tokenHash === tokenHash);
+  if (!session || session.expiresAt <= Date.now()) return null;
+  const user = state.users.find((item) => item.id === session.userId);
+  const group = state.groups.find((item) => item.id === session.groupId);
+  if (!user || !group || user.groupId !== group.id) return null;
+  return { session, user, group };
+}
+
+async function authenticate(req, store) {
+  const token = parseBearer(req);
+  if (!token) throw new HttpError(401, 'UNAUTHORIZED', '缺少有效的登录凭证，请重新登录');
+  const tokenHash = sha256(token);
+  const identity = currentIdentity(store.state, tokenHash);
+  if (!identity) throw new HttpError(401, 'UNAUTHORIZED', '登录凭证无效或已过期，请重新登录');
+  req.auditUserId = identity.user.id;
+  return { tokenHash, ...identity, credentialVersion: credentialVersion(identity.user) };
+}
+
+function assertDraftAuth(draft, auth) {
+  const identity = currentIdentity(draft, auth.tokenHash);
+  if (!identity || identity.user.id !== auth.user.id || identity.group.id !== auth.group.id ||
+      credentialVersion(identity.user) !== auth.credentialVersion) {
+    throw new HttpError(401, 'UNAUTHORIZED', '登录状态无效或凭据已更新，请重新登录');
+  }
+  return identity;
+}
+
+function assertConnected(context) {
+  if (context.signal.aborted || context.req.aborted || context.res.destroyed) {
+    throw new HttpError(408, 'REQUEST_CANCELLED', '请求已取消');
+  }
+}
+
+function createRequestContext(req, res) {
+  const controller = new AbortController();
+  const abort = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  req.once('aborted', abort);
+  res.once('close', abort);
+  return { req, res, signal: controller.signal, controller };
+}
+
+function checkJsonContentType(req) {
+  const value = req.headers['content-type'];
+  if (typeof value !== 'string') throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', '请求必须使用 application/json; charset=utf-8');
+  const [type, ...parameters] = value.split(';').map((part) => part.trim());
+  if (type.toLowerCase() !== 'application/json') {
+    throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', '请求必须使用 application/json');
+  }
+  for (const parameter of parameters) {
+    const match = /^charset\s*=\s*"?([^";]+)"?$/i.exec(parameter);
+    if (match && !/^utf-?8$/i.test(match[1])) {
+      throw new HttpError(415, 'UNSUPPORTED_MEDIA_TYPE', 'JSON 字符集必须是 UTF-8');
+    }
+  }
+}
+
+function checkAnonymousOrigin(req) {
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && !['same-origin', 'none'].includes(fetchSite.toLowerCase())) {
+    throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '拒绝跨站匿名请求');
+  }
+  const origin = req.headers.origin;
+  if (origin === undefined) return;
+  if (typeof origin !== 'string') throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '请求来源无效');
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '请求来源无效');
+  }
+  const forwarded = process.env.TRUST_PROXY === '1'
+    ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()
+    : '';
+  const protocol = forwarded ? `${forwarded}:` : req.socket.encrypted ? 'https:' : 'http:';
+  if (parsed.host !== req.headers.host || parsed.protocol !== protocol || parsed.origin !== origin.replace(/\/$/, '')) {
+    throw new HttpError(403, 'CROSS_ORIGIN_DENIED', '请求来源与目标不一致');
+  }
+}
+
+function readJson(req, context) {
+  checkJsonContentType(req);
+  return new Promise((resolve, reject) => {
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+      req.resume();
+      reject(new HttpError(413, 'PAYLOAD_TOO_LARGE', '请求体不能超过 16KB'));
+      return;
+    }
+
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+    };
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        req.resume();
+        fail(new HttpError(413, 'PAYLOAD_TOO_LARGE', '请求体不能超过 16KB'));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        assertConnected(context);
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+        const value = JSON.parse(text);
+        assertWellFormedStrings(value);
+        resolve(value);
+      } catch (error) {
+        reject(error instanceof HttpError ? error : new HttpError(400, 'INVALID_JSON', '请求体不是有效的 UTF-8 JSON'));
+      }
+    };
+    const onError = () => fail(badInput('请求读取失败'));
+    const onAborted = () => fail(badInput('请求已中断'));
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
+}
+
+function applySecurityHeaders(res) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+}
+
+function sendJson(res, status, payload, headers = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  const body = JSON.stringify(payload);
+  applySecurityHeaders(res);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+    ...headers,
+  });
+  res.end(body);
+}
+
+function sendText(req, res, status, message, headers = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  applySecurityHeaders(res);
+  res.writeHead(status, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    'Content-Length': Buffer.byteLength(message),
+    'Cache-Control': 'no-cache',
+    ...headers,
+  });
+  res.end(req.method === 'HEAD' ? undefined : message);
+}
+
+function inviteExpiresAt(user) {
+  return user.inviteExpiresAt ?? (user.inviteCreatedAt ? user.inviteCreatedAt + INVITE_TTL_MS : Number.MAX_SAFE_INTEGER);
+}
+
+function activeInviteUser(state, code) {
+  return state.users.find((user) => user.inviteCode === code && inviteExpiresAt(user) > Date.now());
+}
+
+function rotateInvite(user, users, invitations, now = Date.now()) {
+  user.inviteCode = generateInviteCode(users, invitations);
+  user.inviteCreatedAt = now;
+  user.inviteExpiresAt = now + INVITE_TTL_MS;
+}
+
+function sessionPayload(state, userId, groupId) {
+  const user = state.users.find((item) => item.id === userId);
+  const group = state.groups.find((item) => item.id === groupId);
+  return {
+    user: { id: user.id, name: user.name },
+    group: { id: group.id, name: group.name },
+    inviteCode: formatInviteCode(user.inviteCode),
+    inviteExpiresAt: inviteExpiresAt(user),
+    cards: groupCards(state, groupId),
+  };
+}
+
+function capSessions(draft, preferredTokenHash) {
+  const now = Date.now();
+  draft.sessions = draft.sessions.filter((session) => session.expiresAt > now);
+  const byUser = new Map();
+  for (const session of draft.sessions) {
+    const sessions = byUser.get(session.userId) || [];
+    sessions.push(session);
+    byUser.set(session.userId, sessions);
+  }
+  const remove = new Set();
+  const preferredFirst = (a, b) => a.tokenHash === preferredTokenHash ? -1 : b.tokenHash === preferredTokenHash ? 1 : 0;
+  for (const sessions of byUser.values()) {
+    sessions.sort((a, b) => b.createdAt - a.createdAt || preferredFirst(a, b));
+    for (const session of sessions.slice(MAX_SESSIONS_PER_USER)) remove.add(session.tokenHash);
+  }
+  const global = [...draft.sessions].sort((a, b) => b.createdAt - a.createdAt || preferredFirst(a, b));
+  for (const session of global.slice(MAX_SESSIONS)) remove.add(session.tokenHash);
+  if (remove.size) draft.sessions = draft.sessions.filter((session) => !remove.has(session.tokenHash));
+}
+
+function createSession(draft, user) {
+  const token = randomBytes(32).toString('base64url');
+  const tokenHash = sha256(token);
+  const now = Date.now();
+  draft.sessions.push({
+    tokenHash,
+    userId: user.id,
+    groupId: user.groupId,
+    createdAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+  });
+  capSessions(draft, tokenHash);
+  return { token, userId: user.id, groupId: user.groupId };
+}
+
+function capInvitations(draft) {
+  if (draft.invitations.length <= MAX_INVITATIONS) return;
+  const keep = new Set([...draft.invitations]
+    .sort((a, b) => b.usedAt - a.usedAt)
+    .slice(0, MAX_INVITATIONS)
+    .map((item) => item.id));
+  draft.invitations = draft.invitations.filter((item) => keep.has(item.id));
+}
+
+function isInside(parent, candidate) {
+  return candidate === parent || candidate.startsWith(parent + path.sep);
+}
+
+async function openStaticFile(filePath, rootRealPath) {
+  let handle;
+  try {
+    const resolved = await realpath(filePath);
+    if (!isInside(rootRealPath, resolved)) return null;
+    handle = await open(resolved, FS_CONSTANTS.O_RDONLY | FS_CONSTANTS.O_NOFOLLOW);
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      await handle.close();
+      return null;
+    }
+    return { filePath: resolved, handle, info };
+  } catch {
+    if (handle) await handle.close().catch(() => {});
+    return null;
+  }
+}
+
+async function serveStatic(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw methodNotAllowed(['GET', 'HEAD']);
+  const deadline = setTimeout(() => res.destroy(), 30_000);
+  try {
+    if (pathname.includes('\\') || pathname.split('/').includes('..')) {
+      throw new HttpError(403, 'FORBIDDEN', '禁止访问该路径');
+    }
+
+    let rootRealPath;
+    try {
+      rootRealPath = await realpath(DIST_DIR);
+    } catch {
+      throw new HttpError(503, 'BUILD_MISSING', '未找到生产静态文件，请先在 bridge 目录运行 npm run build');
+    }
+    const relative = pathname.replace(/^\/+/, '');
+    const candidate = path.resolve(DIST_DIR, relative);
+    if (!isInside(DIST_DIR, candidate)) throw new HttpError(403, 'FORBIDDEN', '禁止访问该路径');
+
+    const indexFile = await openStaticFile(path.join(DIST_DIR, 'index.html'), rootRealPath);
+    if (!indexFile) throw new HttpError(503, 'BUILD_MISSING', '未找到生产静态文件，请先在 bridge 目录运行 npm run build');
+    let selected = await openStaticFile(candidate, rootRealPath);
+    if (!selected) {
+      const acceptsHtml = String(req.headers.accept || '').includes('text/html');
+      const isPageRoute = pathname === '/' || (!pathname.startsWith('/assets/') && (acceptsHtml || !path.extname(pathname)));
+      if (!isPageRoute) {
+        await indexFile.handle.close();
+        throw new HttpError(404, 'NOT_FOUND', '请求的静态资源不存在');
+      }
+      selected = indexFile;
+    } else {
+      await indexFile.handle.close();
+    }
+
+    const { filePath, handle, info } = selected;
+    if (res.destroyed) {
+      await handle.close();
+      return;
+    }
+    const isIndex = filePath === path.join(rootRealPath, 'index.html');
+    try {
+      applySecurityHeaders(res);
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES.get(path.extname(filePath).toLowerCase()) || 'application/octet-stream',
+        'Content-Length': info.size,
+        'Cache-Control': isIndex ? 'no-cache, no-store, must-revalidate' : 'public, max-age=3600',
+        ETag: `W/"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`,
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      await new Promise((resolve, reject) => {
+        const stream = handle.createReadStream({ autoClose: false });
+        let settled = false;
+        const cleanup = () => {
+          res.off('close', onClose);
+          res.off('finish', onFinish);
+          res.off('error', onError);
+          stream.off('error', onError);
+        };
+        const done = (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (error) reject(error);
+          else resolve();
+        };
+        const onFinish = () => done();
+        const onClose = () => {
+          stream.destroy();
+          done();
+        };
+        const onError = (error) => {
+          stream.destroy();
+          done(error);
+        };
+        res.on('close', onClose);
+        res.on('finish', onFinish);
+        res.on('error', onError);
+        stream.on('error', onError);
+        stream.pipe(res);
+      });
+    } finally {
+      await handle.close().catch(() => {});
+    }
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+function parsePort(value) {
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`无效端口：${value}`);
+  return port;
+}
+
+function parseArgs(argv) {
+  let apiOnly = false;
+  let port = process.env.PORT ?? 4173;
+  let host = process.env.HOST || '127.0.0.1';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--api-only') apiOnly = true;
+    else if (arg === '--port') port = argv[++i];
+    else if (arg.startsWith('--port=')) port = arg.slice('--port='.length);
+    else if (arg === '--host') host = argv[++i];
+    else if (arg.startsWith('--host=')) host = arg.slice('--host='.length);
+  }
+  if (typeof host !== 'string' || !host.trim()) throw new Error('无效监听地址');
+  return { apiOnly, port: parsePort(port), host: host.trim() };
+}
+
+export async function createApp({ apiOnly = false, dataDir } = {}) {
+  const store = new Store(resolveDataFile(dataDir));
+  await store.init();
+
+  const authLimiter = new RateLimiter();
+  const writeLimiter = new RateLimiter();
+  const staticLimiter = new RateLimiter();
+  const sseGroups = new Map();
+  const sseClients = new Set();
+  const activeRequests = new Set();
+  const connections = new Set();
+  const connectionsByIp = new Map();
+  let closing = false;
+  let closePromise;
+  let lastPersistenceFailure = 0;
+  let activeScrypt = 0;
+  const scryptQueue = [];
+
+  const ipKey = (req, scope) => `${scope}:ip:${clientIp(req)}`;
+  const nameKey = (req, name, scope) => `${scope}:name:${clientIp(req)}:${normalizeName(name)}`;
+  const tokenKey = (tokenHash, scope) => `${scope}:token:${tokenHash}`;
+  const consumeIp = (req, scope, limit = 30) => authLimiter.consume(ipKey(req, scope), limit, 60_000);
+  const consumeWrite = (req, tokenHash, scope, limit = 20) => {
+    writeLimiter.consume(tokenKey(tokenHash, scope), limit, 60_000);
+    writeLimiter.consume(ipKey(req, scope), limit * 4, 60_000);
+  };
+  const clearAuthFailures = (req) => {
+    for (const key of req.authRateKeys || []) (req.authFailureLimiter || authLimiter).success(key);
+  };
+
+  const pumpScrypt = () => {
+    if (activeScrypt >= SCRYPT_CONCURRENCY) return;
+    const next = scryptQueue.shift();
+    if (next) next();
+  };
+  const acquireScrypt = async (context) => {
+    assertConnected(context);
+    while (activeScrypt >= SCRYPT_CONCURRENCY) {
+      if (scryptQueue.length >= SCRYPT_QUEUE_LIMIT) throw rateLimited(1000);
+      await new Promise((resolve, reject) => {
+        const ready = () => {
+          context.signal.removeEventListener('abort', aborted);
+          resolve();
+        };
+        const aborted = () => {
+          const index = scryptQueue.indexOf(ready);
+          if (index >= 0) scryptQueue.splice(index, 1);
+          reject(new HttpError(408, 'REQUEST_CANCELLED', '请求已取消'));
+        };
+        scryptQueue.push(ready);
+        context.signal.addEventListener('abort', aborted, { once: true });
+      });
+    }
+    activeScrypt += 1;
+  };
+  const scrypt = async (context, operation) => {
+    await acquireScrypt(context);
+    try {
+      assertConnected(context);
+      return await operation();
+    } finally {
+      activeScrypt -= 1;
+      pumpScrypt();
+    }
+  };
+
+  const validClientSession = (client) => {
+    const identity = currentIdentity(store.state, client.tokenHash);
+    return identity && identity.user.id === client.userId && credentialVersion(identity.user) === client.credentialVersion;
+  };
+  const closeSse = (client, destroy = false) => {
+    client.cleanup?.();
+    if (destroy) client.res.destroy();
+    else if (!client.res.writableEnded) client.res.end();
+  };
+  const reconcileSse = () => {
+    for (const client of [...sseClients]) {
+      if (!validClientSession(client)) closeSse(client);
+    }
+  };
+  const writeSse = (client, chunk) => {
+    if (client.res.writableEnded || client.res.destroyed || client.res.writableLength > MAX_SSE_WRITABLE_BYTES ||
+        !validClientSession(client)) {
+      closeSse(client, true);
+      return false;
+    }
+    try {
+      client.res.write(chunk);
+      if (client.res.writableLength > MAX_SSE_WRITABLE_BYTES) {
+        closeSse(client, true);
+        return false;
+      }
+      return true;
+    } catch {
+      closeSse(client, true);
+      return false;
+    }
+  };
+  const addSseClient = (client) => {
+    let clients = sseGroups.get(client.groupId);
+    if (!clients) {
+      clients = new Set();
+      sseGroups.set(client.groupId, clients);
+    }
+    clients.add(client);
+    sseClients.add(client);
+    let active = true;
+    client.cleanup = () => {
+      if (!active) return;
+      active = false;
+      clients.delete(client);
+      sseClients.delete(client);
+      if (clients.size === 0 && sseGroups.get(client.groupId) === clients) sseGroups.delete(client.groupId);
+    };
+  };
+  const broadcastCard = (groupId, card) => {
+    const clients = sseGroups.get(groupId);
+    if (!clients) return;
+    const chunk = `event: card\ndata: ${JSON.stringify({ card })}\n\n`;
+    for (const client of [...clients]) writeSse(client, chunk);
+  };
+
+  const mutate = async (context, operation) => {
+    assertConnected(context);
+    try {
+      const result = await store.mutate((draft) => {
+        assertConnected(context);
+        return operation(draft);
+      }, { signal: context.signal });
+      assertConnected(context);
+      lastPersistenceFailure = 0;
+      reconcileSse();
+      return result;
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (['STORE_BUSY', 'STORE_QUEUE_FULL'].includes(error?.code)) {
+        throw new HttpError(503, error.code, '存储暂时繁忙，请稍后重试', { 'Retry-After': '1' });
+      }
+      if (context.signal.aborted || error?.name === 'AbortError') {
+        throw new HttpError(408, 'REQUEST_CANCELLED', '请求已取消');
+      }
+      lastPersistenceFailure = Date.now();
+      throw error;
+    }
+  };
+
+  const staticReady = async () => {
+    if (apiOnly) return true;
+    const file = await openStaticFile(path.join(DIST_DIR, 'index.html'), await realpath(DIST_DIR));
+    if (!file) return false;
+    await file.handle.close();
+    return true;
+  };
+  const readiness = async () => {
+    let staticAvailable = false;
+    try {
+      staticAvailable = await staticReady();
+    } catch {
+      staticAvailable = false;
+    }
+    const persistent = Date.now() - lastPersistenceFailure >= PERSISTENCE_FAILURE_TTL_MS;
+    return {
+      ready: !closing && staticAvailable && persistent,
+      static: staticAvailable,
+      persistence: persistent,
+    };
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const context = createRequestContext(req, res);
+    activeRequests.add(context);
+    applySecurityHeaders(res);
+    const rawPath = String(req.url || '/').split('?')[0];
+    const isApi = rawPath === '/api' || rawPath.startsWith('/api/') || apiOnly;
+    try {
+      let pathname;
+      try {
+        pathname = decodeURIComponent(rawPath);
+      } catch {
+        throw badInput('请求路径编码无效');
+      }
+      const decodedIsApi = pathname === '/api' || pathname.startsWith('/api/');
+      if (decodedIsApi && !isApi) throw new HttpError(404, 'NOT_FOUND', '接口不存在');
+      if (isApi && pathname !== rawPath) throw new HttpError(404, 'NOT_FOUND', '接口不存在');
+
+      if (isApi) {
+        switch (pathname) {
+          case '/api/health': {
+            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+            const health = await readiness();
+            sendJson(res, health.ready ? 200 : 503, { ok: health.ready, ...health });
+            return;
+          }
+
+          case '/api/register': {
+            req.auditEvent = 'register';
+            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
+            consumeIp(req, 'register', 10);
+            checkAnonymousOrigin(req);
+            const input = validateRegistrationInput(await readJson(req, context));
+            const normalizedName = normalizeName(input.displayName);
+            const scopedKey = nameKey(req, input.displayName, 'register');
+            authLimiter.consume(scopedKey, 5, 60_000);
+            req.authRateKeys = [ipKey(req, 'register'), scopedKey];
+            if (store.state.users.length >= MAX_USERS || !activeInviteUser(store.state, input.inviteCode) ||
+                store.state.users.some((user) => user.normalizedName === normalizedName)) {
+              const invalidInvite = !activeInviteUser(store.state, input.inviteCode);
+              throw invalidInvite
+                ? new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用')
+                : store.state.users.length >= MAX_USERS
+                  ? new HttpError(503, 'USER_QUOTA_EXCEEDED', '用户数量已达到上限')
+                  : new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
+            }
+            const credentials = await scrypt(context, () => hashPassword(input.password));
+            assertConnected(context);
+            const result = await mutate(context, (draft) => {
+              if (draft.users.length >= MAX_USERS) throw new HttpError(503, 'USER_QUOTA_EXCEEDED', '用户数量已达到上限');
+              const inviter = activeInviteUser(draft, input.inviteCode);
+              if (!inviter) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
+              if (draft.users.some((user) => user.normalizedName === normalizedName)) {
+                throw new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
+              }
+              const group = draft.groups.find((item) => item.id === inviter.groupId);
+              if (!group) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效或已被使用');
+              const now = Date.now();
+              const user = {
+                id: randomUUID(),
+                groupId: group.id,
+                name: input.displayName,
+                normalizedName,
+                salt: credentials.salt,
+                keyHash: credentials.keyHash,
+                ...(credentials.kdf ? { kdf: credentials.kdf } : {}),
+                inviteCreatedAt: now,
+                inviteExpiresAt: now + INVITE_TTL_MS,
+                createdAt: now,
+              };
+              draft.invitations.push({
+                id: randomUUID(),
+                codeHash: sha256(input.inviteCode),
+                inviterId: inviter.id,
+                inviterName: inviter.name,
+                inviteeId: user.id,
+                inviteeName: user.name,
+                groupId: group.id,
+                usedAt: now,
+              });
+              rotateInvite(inviter, draft.users, draft.invitations, now);
+              user.inviteCode = generateInviteCode([...draft.users, user], draft.invitations);
+              draft.users.push(user);
+              capInvitations(draft);
+              return { user: { id: user.id, name: user.name }, group: { id: group.id, name: group.name } };
+            });
+            clearAuthFailures(req);
+            securityLog('register', 'success', req, result.user.id);
+            sendJson(res, 201, result);
+            return;
+          }
+
+          case '/api/session': {
+            req.auditEvent = req.method === 'POST' ? 'login' : 'session';
+            if (!['POST', 'GET', 'DELETE'].includes(req.method)) {
+              throw methodNotAllowed(['POST', 'GET', 'DELETE']);
+            }
+            if (req.method === 'POST') {
+              consumeIp(req, 'login', 30);
+              checkAnonymousOrigin(req);
+              const input = validateSessionInput(await readJson(req, context));
+              const normalizedName = normalizeName(input.displayName);
+              const scopedKey = nameKey(req, input.displayName, 'login');
+              authLimiter.consume(scopedKey, 8, 60_000);
+              req.authRateKeys = [ipKey(req, 'login'), scopedKey];
+              const candidates = store.state.users.filter((user) => user.normalizedName === normalizedName);
+              const matchedIds = [];
+              if (candidates.length === 0) {
+                await scrypt(context, () => dummyVerifyPassword(input.password));
+              } else {
+                for (const candidate of candidates) {
+                  if (await scrypt(context, () => verifyPassword(input.password, candidate.salt, candidate.keyHash, candidate.kdf))) {
+                    matchedIds.push(candidate.id);
+                  }
+                }
+              }
+              if (matchedIds.length === 0) throw new HttpError(403, 'FORBIDDEN', '用户名或密码错误');
+              if (matchedIds.length > 1) throw new HttpError(409, 'CONFLICT', '同名用户密码冲突，请联系管理员处理');
+              const matchedUserId = matchedIds[0];
+              const matchedUser = candidates.find((user) => user.id === matchedUserId);
+              assertConnected(context);
+              const { token, userId, groupId } = await mutate(context, (draft) => {
+                const user = draft.users.find((item) => item.id === matchedUserId);
+                if (!user || credentialVersion(user) !== credentialVersion(matchedUser)) {
+                  throw new HttpError(403, 'FORBIDDEN', '用户名或密码错误');
+                }
+                return createSession(draft, user);
+              });
+              clearAuthFailures(req);
+              securityLog('login', 'success', req, userId);
+              sendJson(res, 200, { token, ...sessionPayload(store.state, userId, groupId) });
+              return;
+            }
+
+            const auth = await authenticate(req, store);
+            if (req.method === 'DELETE') {
+              consumeWrite(req, auth.tokenHash, 'logout', 20);
+              await mutate(context, (draft) => {
+                assertDraftAuth(draft, auth);
+                draft.sessions = draft.sessions.filter((item) => item.tokenHash !== auth.tokenHash);
+                return null;
+              });
+              for (const client of [...sseClients]) {
+                if (client.tokenHash === auth.tokenHash) closeSse(client);
+              }
+              securityLog('logout', 'success', req);
+              applySecurityHeaders(res);
+              res.writeHead(204, { 'Cache-Control': 'no-store' });
+              res.end();
+              return;
+            }
+            sendJson(res, 200, sessionPayload(store.state, auth.user.id, auth.group.id));
+            return;
+          }
+
+          case '/api/profile': {
+            req.auditEvent = 'profile_update';
+            if (req.method !== 'PATCH') throw methodNotAllowed(['PATCH']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'profile', 15);
+            const displayName = validateDisplayName(await readJson(req, context));
+            const normalizedName = normalizeName(displayName);
+            if (auth.user.name === displayName && auth.user.normalizedName === normalizedName) {
+              securityLog('profile_update', 'success', req);
+              sendJson(res, 200, sessionPayload(store.state, auth.user.id, auth.group.id));
+              return;
+            }
+            await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              if (draft.users.some((item) => item.id !== user.id && item.normalizedName === normalizedName)) {
+                throw new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
+              }
+              if (user.name === displayName && user.normalizedName === normalizedName) return null;
+              user.name = displayName;
+              user.normalizedName = normalizedName;
+              return null;
+            });
+            securityLog('profile_update', 'success', req);
+            sendJson(res, 200, sessionPayload(store.state, auth.user.id, auth.group.id));
+            return;
+          }
+
+          case '/api/profile/password': {
+            req.auditEvent = 'password_change';
+            if (req.method !== 'PUT') throw methodNotAllowed(['PUT']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'password', 10);
+            const scopedKey = tokenKey(auth.tokenHash, 'password');
+            req.authRateKeys = [scopedKey, ipKey(req, 'password')];
+            req.authFailureLimiter = writeLimiter;
+            const input = await readJson(req, context);
+            if (!isObject(input) || !isValidPassword(input.currentPassword)) throw badInput('原密码格式不正确');
+            validateNewPassword(input);
+            if (input.password === input.currentPassword) throw badInput('新密码不能与原密码相同');
+            if (!await scrypt(context, () => verifyPassword(input.currentPassword, auth.user.salt, auth.user.keyHash, auth.user.kdf))) {
+              throw new HttpError(403, 'INCORRECT_PASSWORD', '原密码错误');
+            }
+            const credentials = await scrypt(context, () => hashPassword(input.password));
+            assertConnected(context);
+            const { token, userId, groupId } = await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              user.salt = credentials.salt;
+              user.keyHash = credentials.keyHash;
+              if (credentials.kdf) user.kdf = credentials.kdf;
+              const now = Date.now();
+              rotateInvite(user, draft.users, draft.invitations, now);
+              draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
+              return createSession(draft, user);
+            });
+            for (const client of [...sseClients]) {
+              if (client.userId === auth.user.id) closeSse(client);
+            }
+            clearAuthFailures(req);
+            securityLog('password_change', 'success', req);
+            sendJson(res, 200, { token, ...sessionPayload(store.state, userId, groupId) });
+            return;
+          }
+
+          case '/api/profile/invite': {
+            req.auditEvent = 'invite_rotate';
+            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'invite_rotate', 10);
+            req.authRateKeys = [tokenKey(auth.tokenHash, 'invite_rotate'), ipKey(req, 'invite_rotate')];
+            req.authFailureLimiter = writeLimiter;
+            const input = await readJson(req, context);
+            if (!isObject(input) || !isValidPassword(input.currentPassword)) throw badInput('原密码格式不正确');
+            if (!await scrypt(context, () => verifyPassword(input.currentPassword, auth.user.salt, auth.user.keyHash, auth.user.kdf))) {
+              throw new HttpError(403, 'INCORRECT_PASSWORD', '原密码错误');
+            }
+            await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              rotateInvite(user, draft.users, draft.invitations);
+              return null;
+            });
+            clearAuthFailures(req);
+            securityLog('invite_rotate', 'success', req);
+            sendJson(res, 200, sessionPayload(store.state, auth.user.id, auth.group.id));
+            return;
+          }
+
+          case '/api/cards': {
+            req.auditEvent = req.method === 'POST' ? 'card_create' : 'cards_read';
+            if (req.method !== 'GET' && req.method !== 'POST') throw methodNotAllowed(['GET', 'POST']);
+            const auth = await authenticate(req, store);
+            if (req.method === 'GET') {
+              sendJson(res, 200, { cards: groupCards(store.state, auth.group.id) });
+              return;
+            }
+            consumeWrite(req, auth.tokenHash, 'card_create', 30);
+            const input = validateCardDraft(await readJson(req, context));
+            const clientId = input.clientId;
+            const requestHash = sha256(JSON.stringify(input));
+            const groupId = auth.group.id;
+            const userId = auth.user.id;
+            const result = await mutate(context, (draft) => {
+              const now = Date.now();
+              draft.idempotency = Array.isArray(draft.idempotency) ? draft.idempotency : [];
+              draft.idempotency = draft.idempotency.filter((record) =>
+                new Date(record.createdAt).getTime() >= now - IDEMPOTENCY_TTL_MS);
+              const { user } = assertDraftAuth(draft, auth);
+              if (clientId !== undefined) {
+                let existing = draft.idempotency.find((record) =>
+                  record.groupId === groupId && record.userId === userId && record.clientId === clientId);
+                if (!existing) {
+                  const oldCard = draft.cards.find((card) =>
+                    card.groupId === groupId && card.userId === userId && card.clientId === clientId);
+                  if (oldCard && Date.parse(oldCard.createdAt) > now - IDEMPOTENCY_TTL_MS) {
+                    existing = {
+                      groupId,
+                      userId,
+                      clientId,
+                      requestHash: sha256(JSON.stringify({
+                        recipient: oldCard.recipient,
+                        subject: oldCard.subject,
+                        body: oldCard.body,
+                        anonymous: oldCard.anonymous,
+                        ...(!oldCard.anonymous ? { authorName: oldCard.authorName } : {}),
+                        paper: { ...oldCard.paper },
+                        clientId,
+                      })),
+                      card: structuredClone(oldCard),
+                      createdAt: oldCard.createdAt,
+                    };
+                    draft.idempotency.push(existing);
+                  }
+                }
+                if (existing) {
+                  if (existing.requestHash && existing.requestHash !== requestHash) {
+                    throw new HttpError(409, 'IDEMPOTENCY_CONFLICT', '相同 clientId 不能用于不同的贺卡内容');
+                  }
+                  if (!existing.requestHash) existing.requestHash = requestHash;
+                  return { card: publicCard(existing.card), created: false };
+                }
+              }
+              const cardFields = {
+                recipient: input.recipient,
+                subject: input.subject,
+                body: input.body,
+                anonymous: input.anonymous,
+                paper: input.paper,
+              };
+              const newCard = {
+                id: randomUUID(),
+                groupId,
+                createdAt: new Date().toISOString(),
+                ...cardFields,
+                ...(!cardFields.anonymous ? { authorName: input.authorName } : {}),
+                ...(clientId !== undefined ? { userId, clientId } : {}),
+              };
+              const card = publicCard(newCard);
+              draft.cards = capGroupCards([newCard, ...draft.cards], groupId);
+              if (clientId !== undefined) {
+                draft.idempotency.push({
+                  groupId,
+                  userId: user.id,
+                  clientId,
+                  requestHash,
+                  card: structuredClone(newCard),
+                  createdAt: new Date(now).toISOString(),
+                });
+              }
+              return { card, created: true };
+            });
+            securityLog('card_create', result.created ? 'created' : 'idempotent_replay', req);
+            sendJson(res, result.created ? 201 : 200, { card: result.card });
+            if (result.created) broadcastCard(groupId, result.card);
+            return;
+          }
+
+          case '/api/events': {
+            req.auditEvent = 'sse_connect';
+            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+            const auth = await authenticate(req, store);
+            const ip = clientIp(req);
+            const tokenCount = [...sseClients].filter((client) => client.tokenHash === auth.tokenHash).length;
+            const userCount = [...sseClients].filter((client) => client.userId === auth.user.id).length;
+            const ipCount = [...sseClients].filter((client) => client.ip === ip).length;
+            if (sseClients.size >= MAX_SSE || tokenCount >= MAX_SSE_PER_TOKEN ||
+                userCount >= MAX_SSE_PER_USER || ipCount >= MAX_SSE_PER_IP) {
+              securityLog('sse_connect', 'quota_exceeded', req);
+              throw new HttpError(429, 'SSE_LIMIT_EXCEEDED', '实时连接数量已达到上限', { 'Retry-After': '5' });
+            }
+            applySecurityHeaders(res);
+            res.writeHead(200, {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache, no-transform',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+            });
+            res.flushHeaders();
+            const client = {
+              groupId: auth.group.id,
+              userId: auth.user.id,
+              tokenHash: auth.tokenHash,
+              credentialVersion: auth.credentialVersion,
+              ip,
+              res,
+              cleanup: null,
+            };
+            addSseClient(client);
+            req.on('aborted', client.cleanup);
+            res.on('close', client.cleanup);
+            res.on('error', client.cleanup);
+            securityLog('sse_connect', 'success', req);
+            if (!writeSse(client, 'retry: 2500\n\n') || !writeSse(client,
+              `event: ready\ndata: ${JSON.stringify({ groupId: auth.group.id, cards: groupCards(store.state, auth.group.id) })}\n\n`)) return;
+            return;
+          }
+
+          default:
+            throw new HttpError(404, 'NOT_FOUND', '接口不存在');
+        }
+      }
+
+      staticLimiter.consume(ipKey(req, 'static'), 240, 60_000);
+      await serveStatic(req, res, pathname);
+    } catch (error) {
+      if (!(error instanceof HttpError) && ['STORE_BUSY', 'STORE_QUEUE_FULL'].includes(error?.code)) {
+        error = new HttpError(503, error.code, '存储暂时繁忙，请稍后重试', { 'Retry-After': '1' });
+      }
+      if (!req.complete && !res.writableEnded) {
+        req.resume();
+        if (!res.headersSent && !error?.headers?.Connection) res.setHeader('Connection', 'close');
+      }
+      const status = error instanceof HttpError ? error.status : 500;
+      const headers = error instanceof HttpError ? error.headers : {};
+      if (req.auditEvent) {
+        if (status === 403 && req.authRateKeys) {
+          for (const key of req.authRateKeys) (req.authFailureLimiter || authLimiter).failure(key);
+        }
+        securityLog(req.auditEvent, 'failure', req);
+      }
+      if (status >= 500 && !(error instanceof HttpError)) {
+        console.error(`[server] 处理请求时发生内部错误：${error?.message || '未知错误'}`);
+      }
+      if (isApi) {
+        sendJson(res, status, {
+          error: {
+            code: error instanceof HttpError ? error.code : 'INTERNAL_ERROR',
+            message: error instanceof HttpError ? error.message : '服务器内部错误，请稍后重试',
+          },
+        }, headers);
+      } else {
+        sendText(req, res, status, error instanceof HttpError ? error.message : '服务器内部错误，请稍后重试', headers);
+      }
+    } finally {
+      activeRequests.delete(context);
+    }
+  });
+
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 15_000;
+  server.keepAliveTimeout = 5000;
+  server.maxRequestsPerSocket = 100;
+  server.maxConnections = MAX_CONNECTIONS;
+  server.on('connection', (socket) => {
+    const ip = socket.remoteAddress || 'unknown';
+    const count = connectionsByIp.get(ip) || 0;
+    if (connections.size >= MAX_CONNECTIONS || count >= MAX_CONNECTIONS_PER_IP) {
+      socket.destroy();
+      return;
+    }
+    connections.add(socket);
+    connectionsByIp.set(ip, count + 1);
+    socket.setTimeout(10_000, () => socket.destroy());
+    socket.once('data', () => socket.setTimeout(0));
+    socket.once('close', () => {
+      connections.delete(socket);
+      const current = connectionsByIp.get(ip) || 1;
+      if (current <= 1) connectionsByIp.delete(ip);
+      else connectionsByIp.set(ip, current - 1);
+    });
+  });
+
+  const heartbeatTimer = setInterval(() => {
+    for (const client of [...sseClients]) writeSse(client, ': heartbeat\n\n');
+  }, 20_000);
+  heartbeatTimer.unref();
+
+  const pruneTimer = setInterval(() => {
+    store.pruneExpiredSessions().then(reconcileSse).catch((error) => {
+      lastPersistenceFailure = Date.now();
+      console.error(`[server] 清理过期会话失败：${error.message}`);
+    });
+  }, 60 * 60 * 1000);
+  pruneTimer.unref();
+
+  return {
+    server,
+    store,
+    close() {
+      if (closePromise) return closePromise;
+      closing = true;
+      clearInterval(heartbeatTimer);
+      clearInterval(pruneTimer);
+      for (const client of [...sseClients]) closeSse(client, true);
+      closePromise = (async () => {
+        if (server.listening) {
+          const closed = new Promise((resolve) => server.close(() => resolve()));
+          server.closeIdleConnections?.();
+          await closed;
+        }
+        if (typeof store.waitForIdle === 'function') await store.waitForIdle();
+        if (typeof store.close === 'function') await store.close();
+      })();
+      return closePromise;
+    },
+  };
+}
+
+async function main() {
+  const { apiOnly, port, host } = parseArgs(process.argv.slice(2));
+  const app = await createApp({ apiOnly });
+  await new Promise((resolve, reject) => {
+    app.server.once('error', reject);
+    app.server.listen(port, host, () => {
+      app.server.off('error', reject);
+      resolve();
+    });
+  });
+  const address = app.server.address();
+  const displayHost = address.family === 'IPv6' ? `[${address.address}]` : address.address;
+  console.log(`[server] ${apiOnly ? '仅 API' : 'API + 静态文件'}服务已启动：http://${displayHost}:${address.port}`);
+
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    const forceTimer = setTimeout(() => process.exit(1), 3000);
+    app.close().then(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    }).catch((error) => {
+      console.error(`[server] 关闭失败：${error.message}`);
+      process.exit(1);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  main().catch((error) => {
+    console.error(`[server] 启动失败：${error.message}`);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,844 @@
+import { chmod, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const BRIDGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const scryptAsync = promisify(scrypt);
+const DUMMY_SALT_HEX = '7f3a91c4e82b60d59f147ac2b8310e65';
+const DUMMY_KEY_HASH_HEX = 'a'.repeat(128);
+const LOCK_STALE_MS = 5 * 60 * 1000;
+const TMP_STALE_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_QUEUE = 64;
+export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const IDEMPOTENCY_TTL_MS = INVITE_TTL_MS;
+
+const LEGACY_KDF = Object.freeze({ algorithm: 'scrypt', version: 1, N: 2 ** 14, r: 8, p: 1, maxmem: 32 * 1024 * 1024 });
+const CURRENT_KDF = Object.freeze({ algorithm: 'scrypt', version: 2, N: 2 ** 15, r: 8, p: 3, maxmem: 64 * 1024 * 1024 });
+const heldLocks = new Set();
+
+export const PAPER_COLORS = new Map([
+  ['#eee5d2', '暖米白'],
+  ['#f4efe4', '雪原白'],
+  ['#e6d7c3', '浅麦色'],
+  ['#dce3dc', '青瓷灰'],
+  ['#e7d6d2', '淡藕粉'],
+]);
+export const PAPER_PATTERNS = new Map([
+  ['plain', '素纸'],
+  ['lines', '细线'],
+  ['snow', '落雪'],
+]);
+
+export const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+export const normalizeName = (name) => name.trim().normalize('NFC').toLowerCase();
+export const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+
+function hasUnpairedSurrogate(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+function hasUnsafeDisplayCharacter(value) {
+  return /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/.test(value) || hasUnpairedSurrogate(value);
+}
+
+export const isValidDisplayName = (name) => typeof name === 'string' &&
+  name.trim().length >= 1 && name.trim().length <= 20 && !hasUnsafeDisplayCharacter(name);
+export const isValidPassword = (password) => typeof password === 'string' &&
+  password.length >= 6 && password.length <= 64 && !hasUnpairedSurrogate(password);
+export const passwordStrengthError = (password) => {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 64) return '密码长度须为 8–64 字';
+  if (hasUnpairedSurrogate(password)) return '密码包含无效的 Unicode 字符';
+  if (!/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+    return '密码须同时包含大写字母、小写字母和数字';
+  }
+  return null;
+};
+
+const INVITE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+export const normalizeInviteCode = (value) => typeof value === 'string'
+  ? value.trim().toUpperCase().replace(/[\s-]/g, '') : '';
+export const isValidInviteCode = (value) => typeof value === 'string' && value === normalizeInviteCode(value) && new RegExp(`^[${INVITE_ALPHABET}]{12}$`).test(value);
+export const formatInviteCode = (value) => value.replace(/(.{4})(?=.)/g, '$1-');
+export const generateInviteCode = (users, invitations = []) => {
+  const active = new Set(users.map((user) => user.inviteCode));
+  const used = new Set(invitations.map((item) => item.codeHash));
+  let code;
+  do {
+    let value = randomBytes(8).readBigUInt64BE() & ((1n << 60n) - 1n);
+    code = '';
+    for (let i = 0; i < 12; i += 1) {
+      code = INVITE_ALPHABET[Number(value & 31n)] + code;
+      value >>= 5n;
+    }
+  } while (active.has(code) || used.has(sha256(code)));
+  return code;
+};
+export const resolveDataFile = (dataDir) => path.join(
+  path.resolve(BRIDGE_DIR, dataDir || process.env.DATA_DIR || 'data'),
+  'river-post.json',
+);
+
+function validKdf(kdf) {
+  if (!isObject(kdf) || Object.keys(kdf).length !== 6) return false;
+  return [LEGACY_KDF, CURRENT_KDF].some((profile) =>
+    ['algorithm', 'version', 'N', 'r', 'p', 'maxmem'].every((key) => kdf[key] === profile[key]));
+}
+
+export async function hashPassword(password) {
+  const strengthError = passwordStrengthError(password);
+  if (strengthError) throw new Error(strengthError);
+  const salt = randomBytes(16);
+  const hash = await derivePassword(password, Buffer.from(salt), CURRENT_KDF);
+  return { salt: salt.toString('hex'), keyHash: hash.toString('hex'), kdf: { ...CURRENT_KDF } };
+}
+
+export async function verifyPassword(password, saltHex, keyHashHex, kdf = LEGACY_KDF) {
+  if (!isValidPassword(password) || typeof saltHex !== 'string' || !/^[0-9a-f]{32}$/.test(saltHex) ||
+      typeof keyHashHex !== 'string' || !/^[0-9a-f]{128}$/.test(keyHashHex) || !validKdf(kdf)) return false;
+  const actual = await derivePassword(password, Buffer.from(saltHex, 'hex'), kdf);
+  const expected = Buffer.from(keyHashHex, 'hex');
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+export function dummyVerifyPassword(password) {
+  return verifyPassword(password, DUMMY_SALT_HEX, DUMMY_KEY_HASH_HEX, CURRENT_KDF);
+}
+
+function derivePassword(password, salt, kdf) {
+  return scryptAsync(password, salt, 64, { N: kdf.N, r: kdf.r, p: kdf.p, maxmem: kdf.maxmem })
+    .then((value) => Buffer.from(value));
+}
+
+function isValidClientId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(value);
+}
+
+function isValidTimestamp(value) {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isFinite(new Date(value).getTime());
+}
+
+function isValidIsoDate(value) {
+  return typeof value === 'string' && value.length > 0 && Number.isFinite(new Date(value).getTime());
+}
+
+function emptyState() {
+  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [] };
+}
+
+function pruneDraftSessions(draft) {
+  const now = Date.now();
+  draft.sessions = draft.sessions.filter((session) => session.expiresAt > now);
+}
+
+function pruneIdempotency(draft) {
+  const cutoff = Date.now() - IDEMPOTENCY_TTL_MS;
+  draft.idempotency = draft.idempotency.filter((record) => new Date(record.createdAt).getTime() >= cutoff);
+}
+
+function sortCards(cards) {
+  cards.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+function checkCollections(data) {
+  if (!isObject(data) || !['groups', 'users', 'sessions', 'cards'].every((key) => Array.isArray(data[key])) ||
+      (data.version >= 3 && !Array.isArray(data.invitations)) ||
+      (data.version >= 4 && !Array.isArray(data.idempotency))) {
+    throw new Error('数据文件缺少版本所需的集合格式');
+  }
+}
+
+function checkGroups(groups, legacy) {
+  const groupIds = new Set();
+  const groupNames = new Set();
+  for (const group of groups) {
+    if (!isObject(group) || typeof group.id !== 'string' || !group.id ||
+        typeof group.normalizedName !== 'string' ||
+        group.normalizedName !== normalizeName(String(group.name || '')) ||
+        typeof group.name !== 'string' || group.name.trim().length < 1 || group.name.trim().length > 32 ||
+        !isValidTimestamp(group.createdAt)) {
+      throw new Error('存在格式错误或时间戳无效的分组记录');
+    }
+    if (legacy) {
+      if (typeof group.salt !== 'string' || !/^[0-9a-f]{32}$/.test(group.salt) ||
+          typeof group.keyHash !== 'string' || !/^[0-9a-f]{128}$/.test(group.keyHash)) {
+        throw new Error('v1 分组缺少有效的密码哈希字段');
+      }
+    } else if (hasOwn(group, 'salt') || hasOwn(group, 'keyHash')) {
+      throw new Error('v2 及后续版本的分组不应包含密码哈希字段');
+    }
+    if (groupIds.has(group.id) || groupNames.has(group.normalizedName)) throw new Error('存在重复的分组记录');
+    groupIds.add(group.id);
+    groupNames.add(group.normalizedName);
+  }
+  return groupIds;
+}
+
+function checkUsers(users, groupIds, version) {
+  const userIds = new Set();
+  const usersById = new Map();
+  const normalizedNames = new Set();
+  const inviteCodes = new Set();
+  for (const user of users) {
+    if (!isObject(user) || typeof user.id !== 'string' || !user.id ||
+        typeof user.groupId !== 'string' || !groupIds.has(user.groupId) ||
+        !isValidDisplayName(user.name) || !isValidTimestamp(user.createdAt) || userIds.has(user.id)) {
+      throw new Error('存在格式错误、名称无效或时间戳无效的用户记录');
+    }
+    if (version >= 2) {
+      const nameKey = version >= 3 ? user.normalizedName : `${user.groupId}\u0000${user.normalizedName}`;
+      if (user.normalizedName !== normalizeName(user.name) ||
+          typeof user.salt !== 'string' || !/^[0-9a-f]{32}$/.test(user.salt) ||
+          typeof user.keyHash !== 'string' || !/^[0-9a-f]{128}$/.test(user.keyHash) ||
+          (version >= 4 && !validKdf(user.kdf)) || (hasOwn(user, 'kdf') && !validKdf(user.kdf)) ||
+          normalizedNames.has(nameKey)) {
+        throw new Error('用户密码字段无效或规范化用户名重复');
+      }
+      normalizedNames.add(nameKey);
+    }
+    if (version >= 3) {
+      if (!isValidInviteCode(user.inviteCode) || inviteCodes.has(user.inviteCode)) {
+        throw new Error('用户邀请码无效或重复');
+      }
+      inviteCodes.add(user.inviteCode);
+    }
+    if (version >= 4 && (!isValidTimestamp(user.inviteCreatedAt) || !isValidTimestamp(user.inviteExpiresAt) ||
+        user.inviteExpiresAt !== user.inviteCreatedAt + INVITE_TTL_MS)) {
+      throw new Error('用户邀请码有效期无效');
+    }
+    userIds.add(user.id);
+    usersById.set(user.id, user);
+  }
+  return usersById;
+}
+
+function checkSessions(sessions, usersById) {
+  const tokenHashes = new Set();
+  for (const session of sessions) {
+    const user = isObject(session) ? usersById.get(session.userId) : null;
+    if (!session || typeof session.tokenHash !== 'string' || !/^[0-9a-f]{64}$/.test(session.tokenHash) ||
+        !user || typeof session.groupId !== 'string' || user.groupId !== session.groupId ||
+        !isValidTimestamp(session.createdAt) || !isValidTimestamp(session.expiresAt) || tokenHashes.has(session.tokenHash)) {
+      throw new Error('存在格式错误或时间戳无效的会话记录');
+    }
+    tokenHashes.add(session.tokenHash);
+  }
+}
+
+const CARD_KEYS = new Set(['id', 'groupId', 'createdAt', 'recipient', 'subject', 'body', 'anonymous', 'authorName', 'paper', 'userId', 'clientId']);
+const PAPER_KEYS = ['color', 'colorName', 'pattern', 'patternName'];
+
+function checkCard(card, groupIds, usersById) {
+  if (!isObject(card) || typeof card.id !== 'string' || !card.id ||
+      typeof card.groupId !== 'string' || !groupIds.has(card.groupId) || !isValidIsoDate(card.createdAt) ||
+      typeof card.anonymous !== 'boolean' || Object.keys(card).some((key) => !CARD_KEYS.has(key)) ||
+      (!card.anonymous && (typeof card.authorName !== 'string' || !card.authorName || card.authorName.length > 20)) ||
+      (card.anonymous && hasOwn(card, 'authorName'))) {
+    throw new Error('存在格式错误或时间戳无效的贺卡记录');
+  }
+  for (const [key, max] of [['recipient', 20], ['subject', 40], ['body', 600]]) {
+    if (typeof card[key] !== 'string' || card[key].length < 1 || card[key].length > max) {
+      throw new Error('存在字段越界的贺卡记录');
+    }
+  }
+  if (!isObject(card.paper) || Object.keys(card.paper).length !== PAPER_KEYS.length ||
+      Object.keys(card.paper).some((key) => !PAPER_KEYS.includes(key)) ||
+      card.paper.colorName !== PAPER_COLORS.get(card.paper.color) ||
+      card.paper.patternName !== PAPER_PATTERNS.get(card.paper.pattern)) {
+    throw new Error('存在卡纸字段、颜色或花纹标签错误的贺卡记录');
+  }
+
+  const hasClientId = hasOwn(card, 'clientId');
+  const hasUserId = hasOwn(card, 'userId');
+  if (hasClientId && !isValidClientId(card.clientId)) throw new Error('存在格式错误的贺卡 clientId');
+  if (hasUserId) {
+    const author = typeof card.userId === 'string' ? usersById.get(card.userId) : null;
+    if (!author || author.groupId !== card.groupId) throw new Error('存在 userId 无效或跨组的贺卡记录');
+  }
+  if (hasClientId && !hasUserId) throw new Error('带 clientId 的贺卡缺少 userId');
+}
+
+function checkCards(cards, groupIds, usersById) {
+  const ids = new Set();
+  const idempotencyKeys = new Set();
+  const cardsByKey = new Map();
+  for (const card of cards) {
+    checkCard(card, groupIds, usersById);
+    if (ids.has(card.id)) throw new Error('存在重复的贺卡 id');
+    ids.add(card.id);
+    if (hasOwn(card, 'clientId')) {
+      const key = JSON.stringify([card.groupId, card.userId, card.clientId]);
+      if (idempotencyKeys.has(key)) throw new Error('存在重复的贺卡幂等键');
+      idempotencyKeys.add(key);
+      cardsByKey.set(key, card);
+    }
+  }
+  return cardsByKey;
+}
+
+function checkInvitations(invitations, groupIds, usersById) {
+  const ids = new Set();
+  const codeHashes = new Set();
+  const inviteeIds = new Set();
+  for (const item of invitations) {
+    if (!isObject(item) || typeof item.id !== 'string' || !item.id ||
+        typeof item.codeHash !== 'string' || !/^[0-9a-f]{64}$/.test(item.codeHash) ||
+        typeof item.inviterId !== 'string' || !item.inviterId ||
+        typeof item.inviteeId !== 'string' || !item.inviteeId || item.inviterId === item.inviteeId ||
+        !isValidDisplayName(item.inviterName) || !isValidDisplayName(item.inviteeName) ||
+        typeof item.groupId !== 'string' || !groupIds.has(item.groupId) ||
+        !isValidTimestamp(item.usedAt) || ids.has(item.id) || codeHashes.has(item.codeHash) || inviteeIds.has(item.inviteeId)) {
+      throw new Error('存在格式错误、时间戳无效或重复的邀请记录');
+    }
+    for (const [id, groupId] of [[item.inviterId, item.groupId], [item.inviteeId, item.groupId]]) {
+      const user = usersById.get(id);
+      if (user && user.groupId !== groupId) throw new Error('邀请记录中的成员分组不一致');
+    }
+    ids.add(item.id);
+    codeHashes.add(item.codeHash);
+    inviteeIds.add(item.inviteeId);
+  }
+  return codeHashes;
+}
+
+function checkIdempotency(records, groupIds, usersById, cardsByKey) {
+  const keys = new Set();
+  for (const record of records) {
+    if (!isObject(record) || Object.keys(record).length !== 6 ||
+        !['groupId', 'userId', 'clientId', 'requestHash', 'card', 'createdAt'].every((key) => hasOwn(record, key)) ||
+        typeof record.groupId !== 'string' || !groupIds.has(record.groupId) ||
+        typeof record.userId !== 'string' || !usersById.has(record.userId) || usersById.get(record.userId).groupId !== record.groupId ||
+        !isValidClientId(record.clientId) ||
+        (record.requestHash !== '' && (typeof record.requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(record.requestHash))) ||
+        !isValidIsoDate(record.createdAt)) {
+      throw new Error('存在格式错误或时间戳无效的幂等记录');
+    }
+    checkCard(record.card, groupIds, usersById);
+    if (record.card.groupId !== record.groupId || record.card.userId !== record.userId || record.card.clientId !== record.clientId) {
+      throw new Error('幂等记录与首次贺卡的身份字段不一致');
+    }
+    const key = JSON.stringify([record.groupId, record.userId, record.clientId]);
+    if (keys.has(key)) throw new Error('存在重复的幂等记录');
+    keys.add(key);
+    const currentCard = cardsByKey.get(key);
+    if (currentCard && !isDeepStrictEqual(currentCard, record.card)) throw new Error('幂等记录与现有贺卡不一致');
+  }
+}
+
+function validateV1(data) {
+  checkCollections(data);
+  if (data.version !== 1 && data.version !== undefined) throw new Error('不是 v1 数据文件');
+  const groupIds = checkGroups(data.groups, true);
+  const usersById = checkUsers(data.users, groupIds, 1);
+  checkSessions(data.sessions, usersById);
+  checkCards(data.cards, groupIds, usersById);
+}
+
+function validateV2(data) {
+  checkCollections(data);
+  if (data.version !== 2) throw new Error('数据文件版本必须是 2');
+  const groupIds = checkGroups(data.groups, false);
+  const usersById = checkUsers(data.users, groupIds, 2);
+  checkSessions(data.sessions, usersById);
+  checkCards(data.cards, groupIds, usersById);
+}
+
+function validateV3(data) {
+  checkCollections(data);
+  if (data.version !== 3) throw new Error('数据文件版本必须是 3');
+  const groupIds = checkGroups(data.groups, false);
+  const usersById = checkUsers(data.users, groupIds, 3);
+  checkSessions(data.sessions, usersById);
+  checkCards(data.cards, groupIds, usersById);
+  const usedCodes = checkInvitations(data.invitations, groupIds, usersById);
+  if (data.users.some((user) => usedCodes.has(sha256(user.inviteCode)))) {
+    throw new Error('有效邀请码与历史邀请码重复');
+  }
+}
+
+function validateV4(data) {
+  checkCollections(data);
+  if (data.version !== 4) throw new Error('数据文件版本必须是 4');
+  const groupIds = checkGroups(data.groups, false);
+  const usersById = checkUsers(data.users, groupIds, 4);
+  checkSessions(data.sessions, usersById);
+  const cardsByKey = checkCards(data.cards, groupIds, usersById);
+  const usedCodes = checkInvitations(data.invitations, groupIds, usersById);
+  if (data.users.some((user) => usedCodes.has(sha256(user.inviteCode)))) {
+    throw new Error('有效邀请码与历史邀请码重复');
+  }
+  checkIdempotency(data.idempotency, groupIds, usersById, cardsByKey);
+}
+
+function checkMigrationNameConflicts(data) {
+  const names = new Map();
+  const groupsById = new Map(data.groups.map((group) => [group.id, group]));
+  for (const user of data.users) {
+    const key = normalizeName(user.name);
+    if (!names.has(key)) names.set(key, []);
+    names.get(key).push(user);
+  }
+  const conflicts = [];
+  for (const users of names.values()) {
+    if (new Set(users.map((user) => user.groupId)).size < 2) continue;
+    for (const user of users) {
+      const group = groupsById.get(user.groupId);
+      conflicts.push(`用户ID=${JSON.stringify(user.id)}，姓名=${JSON.stringify(user.name)}，组=${JSON.stringify(group?.name || user.groupId)}（组ID=${JSON.stringify(user.groupId)}）`);
+    }
+  }
+  if (conflicts.length) throw new Error(`迁移前发现跨组同名冲突，请先在旧版本中改名或合并：\n${conflicts.map((line) => `- ${line}`).join('\n')}`);
+}
+
+function migrateV3Data(data) {
+  validateV3(data);
+  const migrated = { ...structuredClone(data), version: 4, idempotency: [] };
+  const now = Date.now();
+  for (const user of migrated.users) {
+    user.kdf = { ...(user.kdf || LEGACY_KDF) };
+    user.inviteCreatedAt = now;
+    user.inviteExpiresAt = now + INVITE_TTL_MS;
+  }
+  for (const card of migrated.cards) {
+    if (!hasOwn(card, 'clientId')) continue;
+    migrated.idempotency.push({
+      groupId: card.groupId,
+      userId: card.userId,
+      clientId: card.clientId,
+      requestHash: '',
+      card: structuredClone(card),
+      createdAt: card.createdAt,
+    });
+  }
+  pruneDraftSessions(migrated);
+  pruneIdempotency(migrated);
+  sortCards(migrated.cards);
+  validateV4(migrated);
+  return migrated;
+}
+
+function migrateV2Data(data) {
+  validateV2(data);
+  checkMigrationNameConflicts(data);
+  const migrated = { ...structuredClone(data), version: 3, invitations: [] };
+  for (const user of migrated.users) user.inviteCode = generateInviteCode(migrated.users);
+  return migrateV3Data(migrated);
+}
+
+function migrateV1Data(data) {
+  validateV1(data);
+  checkMigrationNameConflicts(data);
+  const groupsById = new Map(data.groups.map((group) => [group.id, group]));
+  const migrated = {
+    version: 2,
+    groups: data.groups.map((group) => ({
+      id: group.id,
+      normalizedName: group.normalizedName,
+      name: group.name,
+      createdAt: group.createdAt,
+    })),
+    users: data.users.map((user) => {
+      const group = groupsById.get(user.groupId);
+      return {
+        id: user.id,
+        groupId: user.groupId,
+        name: user.name,
+        normalizedName: normalizeName(user.name),
+        salt: group.salt,
+        keyHash: group.keyHash,
+        createdAt: user.createdAt,
+      };
+    }),
+    sessions: data.sessions.map((session) => ({ ...session })),
+    cards: data.cards.map((card) => structuredClone(card)),
+  };
+  return migrateV2Data(migrated);
+}
+
+function migrateData(data) {
+  if (data.version === 2) return migrateV2Data(data);
+  if (data.version === 1 || data.version === undefined) return migrateV1Data(data);
+  if (data.version === 3) return migrateV3Data(data);
+  validateV4(data);
+  const loaded = structuredClone(data);
+  pruneDraftSessions(loaded);
+  pruneIdempotency(loaded);
+  sortCards(loaded.cards);
+  return loaded;
+}
+
+function storeError(message, status, code) {
+  return Object.assign(new Error(message), { status, code, expose: true });
+}
+
+function abortError() {
+  return Object.assign(new Error('操作已取消'), { name: 'AbortError', code: 'ABORT_ERR' });
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError();
+}
+
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function completeRuntimeState(draft, previous) {
+  const previousUsers = new Map(previous.users.map((user) => [user.id, user]));
+  const now = Date.now();
+  for (const user of draft.users) {
+    const old = previousUsers.get(user.id);
+    if (!hasOwn(user, 'kdf')) user.kdf = { ...(old?.kdf || CURRENT_KDF) };
+    if (old && (old.salt !== user.salt || old.keyHash !== user.keyHash) && isDeepStrictEqual(old.kdf, user.kdf)) {
+      user.kdf = { ...CURRENT_KDF };
+    }
+    if (old && old.inviteCode !== user.inviteCode) {
+      user.inviteCreatedAt = now;
+      user.inviteExpiresAt = now + INVITE_TTL_MS;
+    } else {
+      if (!isValidTimestamp(user.inviteCreatedAt)) user.inviteCreatedAt = old?.inviteCreatedAt || now;
+      if (!isValidTimestamp(user.inviteExpiresAt)) user.inviteExpiresAt = user.inviteCreatedAt + INVITE_TTL_MS;
+    }
+  }
+  const used = new Set(draft.invitations.map((item) => item.codeHash));
+  for (const user of draft.users) {
+    if (!used.has(sha256(user.inviteCode))) continue;
+    user.inviteCode = generateInviteCode(draft.users, draft.invitations);
+    user.inviteCreatedAt = now;
+    user.inviteExpiresAt = now + INVITE_TTL_MS;
+  }
+  const previousCardKeys = new Set(previous.cards.filter((card) => hasOwn(card, 'clientId'))
+    .map((card) => JSON.stringify([card.groupId, card.userId, card.clientId])));
+  const keys = new Set(draft.idempotency.map((record) => JSON.stringify([record.groupId, record.userId, record.clientId])));
+  for (const card of draft.cards) {
+    if (!hasOwn(card, 'clientId')) continue;
+    const key = JSON.stringify([card.groupId, card.userId, card.clientId]);
+    if (keys.has(key) || previousCardKeys.has(key)) continue;
+    draft.idempotency.push({
+      groupId: card.groupId,
+      userId: card.userId,
+      clientId: card.clientId,
+      requestHash: '',
+      card: structuredClone(card),
+      createdAt: card.createdAt,
+    });
+    keys.add(key);
+  }
+}
+
+export class Store {
+  constructor(filePath = resolveDataFile(), { maxQueue = DEFAULT_MAX_QUEUE } = {}) {
+    if (!Number.isInteger(maxQueue) || maxQueue < 1) throw new TypeError('maxQueue 必须是正整数');
+    this.filePath = path.resolve(filePath);
+    this.state = emptyState();
+    this.queue = Promise.resolve();
+    this.maxQueue = maxQueue;
+    this.tasks = [];
+    this.pending = 0;
+    this.active = false;
+    this.readOnly = false;
+    this.initialized = false;
+    this.closing = false;
+    this.closePromise = null;
+    this.diskDigest = undefined;
+    this.lockToken = null;
+  }
+
+  get lockPath() {
+    return `${this.filePath}.lock`;
+  }
+
+  async acquireLock() {
+    if (heldLocks.has(this.filePath)) throw storeError('同一数据文件已由另一个 Store 实例锁定', 409, 'STORE_LOCKED');
+    const token = randomUUID();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let handle;
+      try {
+        handle = await open(this.lockPath, 'wx', 0o600);
+        heldLocks.add(this.filePath);
+        this.lockToken = token;
+        await handle.writeFile(JSON.stringify({ pid: process.pid, token, createdAt: new Date().toISOString() }));
+        await handle.sync();
+        return;
+      } catch (error) {
+        if (error.code !== 'EEXIST') {
+          if (handle) {
+            heldLocks.delete(this.filePath);
+            this.lockToken = null;
+            await unlink(this.lockPath).catch(() => {});
+          }
+          throw error;
+        }
+        const stale = await this.isStaleLock();
+        if (!stale) throw storeError(`数据文件正在被其他进程使用：${this.filePath}`, 409, 'STORE_LOCKED');
+        await unlink(this.lockPath);
+      } finally {
+        await handle?.close().catch(() => {});
+      }
+    }
+    throw storeError('无法取得数据文件独占锁', 409, 'STORE_LOCKED');
+  }
+
+  async isStaleLock() {
+    let raw;
+    let info;
+    try {
+      raw = await readFile(this.lockPath, 'utf8');
+      info = await stat(this.lockPath);
+    } catch {
+      return false;
+    }
+    let record;
+    try {
+      record = JSON.parse(raw);
+    } catch {
+      record = null;
+    }
+    const createdAt = record ? new Date(record.createdAt).getTime() : NaN;
+    const wellFormed = isObject(record) && typeof record.token === 'string' && record.token.length > 0 &&
+      Number.isInteger(record.pid) && record.pid > 0 && Number.isFinite(createdAt);
+    if (wellFormed && !processAlive(record.pid)) return true;
+    const timestamp = Number.isFinite(createdAt) ? createdAt : info.mtimeMs;
+    if (!Number.isFinite(timestamp) || Date.now() - timestamp <= LOCK_STALE_MS) return false;
+    return !processAlive(record?.pid);
+  }
+
+  async releaseLock() {
+    if (!this.lockToken) return;
+    const token = this.lockToken;
+    this.lockToken = null;
+    heldLocks.delete(this.filePath);
+    try {
+      const raw = await readFile(this.lockPath, 'utf8');
+      if (JSON.parse(raw).token === token) await unlink(this.lockPath);
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.name !== 'SyntaxError') throw error;
+    }
+  }
+
+  async cleanupTmpFiles() {
+    const base = path.basename(this.filePath);
+    const now = Date.now();
+    let entries;
+    try {
+      entries = await readdir(path.dirname(this.filePath), { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.name.startsWith(`${base}.`) || !entry.name.endsWith('.tmp')) continue;
+      const filePath = path.join(path.dirname(this.filePath), entry.name);
+      try {
+        const info = await stat(filePath);
+        if (now - info.mtimeMs > TMP_STALE_MS) await unlink(filePath);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+  }
+
+  async init({ readOnly = false } = {}) {
+    if (this.initialized) return;
+    this.readOnly = readOnly;
+    if (!readOnly) {
+      await mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+      await chmod(path.dirname(this.filePath), 0o700);
+      await this.acquireLock();
+    }
+    try {
+      if (!readOnly) await this.cleanupTmpFiles();
+      let raw;
+      try {
+        raw = await readFile(this.filePath);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw new Error(`无法读取数据文件 ${this.filePath}：${error.message}`);
+        this.diskDigest = null;
+        if (!readOnly) await this.persist(this.state);
+        this.initialized = true;
+        return;
+      }
+      this.diskDigest = sha256(raw);
+      if (!readOnly) await chmod(this.filePath, 0o600);
+
+      let data;
+      try {
+        data = JSON.parse(raw.toString('utf8'));
+      } catch {
+        throw new Error(`数据文件已损坏（非法 JSON），未做任何修改：${this.filePath}`);
+      }
+      if (readOnly) {
+        try {
+          if (data?.version !== 4) throw new Error(`只读模式不会迁移 v${data?.version || 1} 数据；请先通过写命令完成升级`);
+          validateV4(data);
+          this.state = structuredClone(data);
+          this.initialized = true;
+        } catch (error) {
+          throw new Error(`只读数据加载失败，未修改文件内容（${this.filePath}）：${error.message}`);
+        }
+        return;
+      }
+      let migrated;
+      try {
+        migrated = migrateData(data);
+      } catch (error) {
+        throw new Error(`v${data?.version || 1} 数据加载或迁移校验失败，未修改文件内容（${this.filePath}）：${error.message}`);
+      }
+      this.state = migrated;
+      if (!isDeepStrictEqual(data, migrated)) await this.persist(this.state);
+      this.initialized = true;
+    } catch (error) {
+      if (!readOnly) await this.releaseLock().catch(() => {});
+      throw error;
+    }
+  }
+
+  async currentDiskDigest() {
+    try {
+      return sha256(await readFile(this.filePath));
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  async persist(state) {
+    if (this.readOnly) throw storeError('只读 Store 不能写入数据文件', 409, 'STORE_READ_ONLY');
+    if (!this.lockToken) throw storeError('数据文件尚未取得写锁', 409, 'STORE_NOT_INITIALIZED');
+    if (this.diskDigest !== await this.currentDiskDigest()) {
+      throw storeError('数据文件已被外部修改，已拒绝旧快照覆盖；请重新初始化 Store', 409, 'STORE_STALE');
+    }
+    const serialized = JSON.stringify(state, null, 2);
+    const directory = path.dirname(this.filePath);
+    const tmpPath = path.join(directory, `${path.basename(this.filePath)}.${randomBytes(16).toString('hex')}.tmp`);
+    let handle;
+    let renamed = false;
+    try {
+      handle = await open(tmpPath, 'wx', 0o600);
+      await handle.writeFile(serialized, 'utf8');
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await rename(tmpPath, this.filePath);
+      renamed = true;
+      this.diskDigest = sha256(serialized);
+      const directoryHandle = await open(directory, 'r');
+      try {
+        await directoryHandle.sync();
+      } finally {
+        await directoryHandle.close();
+      }
+      await chmod(this.filePath, 0o600);
+    } finally {
+      await handle?.close().catch(() => {});
+      if (!renamed) await unlink(tmpPath).catch(() => {});
+    }
+  }
+
+  mutate(fn, options = {}) {
+    const signal = options?.signal || (typeof options?.aborted === 'boolean' ? options : null);
+    if (this.readOnly) return Promise.reject(storeError('只读 Store 不能执行写事务', 409, 'STORE_READ_ONLY'));
+    if (!this.initialized || this.closing) return Promise.reject(storeError('Store 未初始化或正在关闭', 409, 'STORE_CLOSED'));
+    if (signal?.aborted) return Promise.reject(abortError());
+    if (this.pending >= this.maxQueue) return Promise.reject(storeError('存储队列繁忙，请稍后重试', 503, 'STORE_BUSY'));
+
+    if (this.pending === 0) {
+      let resolveIdle;
+      this.queue = new Promise((resolve) => { resolveIdle = resolve; });
+      this.resolveIdle = resolveIdle;
+    }
+    this.pending += 1;
+    return new Promise((resolve, reject) => {
+      const task = { fn, signal, resolve, reject, started: false };
+      task.onAbort = () => {
+        if (task.started) return;
+        const index = this.tasks.indexOf(task);
+        if (index !== -1) this.tasks.splice(index, 1);
+        this.finishTask();
+        reject(abortError());
+      };
+      signal?.addEventListener('abort', task.onAbort, { once: true });
+      this.tasks.push(task);
+      this.pump();
+    });
+  }
+
+  pump() {
+    if (this.active || this.tasks.length === 0) return;
+    const task = this.tasks.shift();
+    task.started = true;
+    this.active = true;
+    this.runMutation(task).then(task.resolve, task.reject).finally(() => {
+      task.signal?.removeEventListener('abort', task.onAbort);
+      this.active = false;
+      this.finishTask();
+      this.pump();
+    });
+  }
+
+  finishTask() {
+    this.pending -= 1;
+    if (this.pending === 0) {
+      this.resolveIdle?.();
+      this.resolveIdle = null;
+    }
+  }
+
+  async runMutation({ fn, signal }) {
+    throwIfAborted(signal);
+    const draft = structuredClone(this.state);
+    pruneDraftSessions(draft);
+    pruneIdempotency(draft);
+    const result = await fn(draft, signal);
+    throwIfAborted(signal);
+    completeRuntimeState(draft, this.state);
+    pruneDraftSessions(draft);
+    pruneIdempotency(draft);
+    validateV4(draft);
+    if (isDeepStrictEqual(draft, this.state)) return result;
+    throwIfAborted(signal);
+    await this.persist(draft);
+    this.state = draft;
+    return result;
+  }
+
+  pruneExpiredSessions() {
+    if (this.readOnly || this.closing || !this.state.sessions.some((session) => session.expiresAt <= Date.now())) {
+      return Promise.resolve();
+    }
+    return this.mutate((draft) => {
+      pruneDraftSessions(draft);
+      return null;
+    });
+  }
+
+  waitForIdle() {
+    return this.queue;
+  }
+
+  close() {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    this.closePromise = (async () => {
+      await this.waitForIdle();
+      if (!this.readOnly) await this.releaseLock();
+      this.initialized = false;
+    })();
+    return this.closePromise;
+  }
+}
