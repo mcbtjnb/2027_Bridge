@@ -251,6 +251,7 @@ export function createCardSession({
       group: { id: data.group.id, name: data.group.name },
       inviteCode: data.inviteCode,
       inviteExpiresAt: data.inviteExpiresAt ?? null,
+      totpEnabled: Boolean(data.totpEnabled),
       cards: merge ? mergeCards(cards, current?.cards || []) : mergeCards(cards),
     };
     emitCards(current.cards);
@@ -271,6 +272,17 @@ export function createCardSession({
     return current;
   }
 
+  function applyRotatedSession(data) {
+    const next = applySession(data, { merge: true });
+    if (typeof data.token === 'string' && data.token && data.token !== token) {
+      token = data.token;
+      writeToken(token);
+      broadcast({ type: 'session', token });
+      connectEvents();
+    }
+    return next;
+  }
+
   async function restore(external = false) {
     if (!token || destroyed) return null;
     try {
@@ -285,6 +297,7 @@ export function createCardSession({
   async function login(details) {
     invalidate();
     const { data } = await request('/api/session', { method: 'POST', body: details, authenticated: false });
+    if (data.mfaRequired === true && typeof data.preAuthToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(data.preAuthToken)) return data;
     if (typeof data.token !== 'string' || !data.token) throw new ApiError(500, 'INVALID_RESPONSE', '登录响应缺少会话凭证');
     return acceptSession(data, data.token, { notify: true });
   }
@@ -347,14 +360,28 @@ export function createCardSession({
   async function updatePassword(details) {
     refreshSequence += 1;
     const { data } = await request('/api/profile/password', { method: 'PUT', body: details });
-    const next = applySession(data, { merge: true });
-    if (typeof data.token === 'string' && data.token && data.token !== token) {
-      token = data.token;
-      writeToken(token);
-      broadcast({ type: 'session', token });
-      connectEvents();
+    return applyRotatedSession(data);
+  }
+
+  async function setupTotp(currentPassword) {
+    refreshSequence += 1;
+    return (await request('/api/profile/totp', { method: 'POST', body: { currentPassword } })).data;
+  }
+
+  async function enableTotp(code) {
+    refreshSequence += 1;
+    const { data } = await request('/api/profile/totp', { method: 'PUT', body: { code } });
+    if (!Array.isArray(data.recoveryCodes) || data.recoveryCodes.length !== 8 ||
+        data.recoveryCodes.some((code) => typeof code !== 'string' || !/^(?:[0-9A-F]{4}-){4}[0-9A-F]{4}$/.test(code))) {
+      throw new ApiError(500, 'INVALID_RESPONSE', '动态验证启用响应缺少有效恢复码');
     }
-    return next;
+    return { session: applyRotatedSession(data), recoveryCodes: data.recoveryCodes };
+  }
+
+  async function disableTotp(details) {
+    refreshSequence += 1;
+    const { data } = await request('/api/profile/totp', { method: 'DELETE', body: details });
+    return applyRotatedSession(data);
   }
 
   async function rotateInvite(currentPassword) {
@@ -504,6 +531,9 @@ export function createCardSession({
     logout,
     updateProfile,
     updatePassword,
+    setupTotp,
+    enableTotp,
+    disableTotp,
     rotateInvite,
     saveCard,
     refresh,

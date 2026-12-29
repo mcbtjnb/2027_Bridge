@@ -11,6 +11,9 @@ export function createProfileCenter({
   onRefreshSession,
   onUpdateProfile,
   onUpdatePassword,
+  onSetupTotp = async () => { throw new Error('动态验证暂不可用'); },
+  onEnableTotp = async () => { throw new Error('动态验证暂不可用'); },
+  onDisableTotp = async () => { throw new Error('动态验证暂不可用'); },
   onRotateInvite = async () => { throw new Error('邀请码轮换暂不可用'); },
 } = {}) {
   const abort = new AbortController();
@@ -31,6 +34,7 @@ export function createProfileCenter({
         <button type="button" role="tab" id="auth-tab-invite" aria-controls="auth-panel-invite" data-profile-tab="invite">邀请码</button>
         <button type="button" role="tab" id="auth-tab-name" aria-controls="auth-panel-name" data-profile-tab="name">修改用户名</button>
         <button type="button" role="tab" id="auth-tab-password" aria-controls="auth-panel-password" data-profile-tab="password">修改密码</button>
+        <button type="button" role="tab" id="auth-tab-totp" aria-controls="auth-panel-totp" data-profile-tab="totp">动态验证</button>
       </div>
       <form class="auth-profile-panel auth-profile-form" role="tabpanel" id="auth-panel-invite" aria-labelledby="auth-tab-invite" data-profile-panel="invite" data-invite-form novalidate>
         <span class="auth-profile-label">你的邀请码</span>
@@ -65,6 +69,35 @@ export function createProfileCenter({
         <button class="auth-profile-action" type="submit">保存新密码</button>
         <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
       </form>
+      <div class="auth-profile-panel" role="tabpanel" id="auth-panel-totp" aria-labelledby="auth-tab-totp" data-profile-panel="totp" hidden>
+        <form class="auth-profile-form" data-totp-start-form novalidate>
+          <p>使用 Microsoft Authenticator 等支持 TOTP 的应用，在密码之外增加一层登录验证。</p>
+          <label>当前密码<input name="currentPassword" type="password" required minlength="6" maxlength="64" autocomplete="current-password"></label>
+          <button class="auth-profile-action" type="submit">设置 Authenticator</button>
+          <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
+        </form>
+        <form class="auth-profile-form" data-totp-enable-form novalidate hidden>
+          <p>用 Authenticator 扫码，或选择手动输入账号密钥。</p>
+          <img class="auth-totp-qr" data-totp-qr width="220" height="220" alt="Authenticator 设置二维码">
+          <code class="auth-totp-secret" data-totp-secret></code>
+          <label>输入 6 位动态码<input name="code" type="text" required maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="000000"></label>
+          <button class="auth-profile-action" type="submit">启用动态验证</button>
+          <button type="button" data-totp-setup-cancel>取消设置</button>
+          <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
+        </form>
+        <form class="auth-profile-form" data-totp-disable-form novalidate hidden>
+          <p>动态验证已启用。停用需要同时验证密码和动态码，也可以使用一次性恢复码。</p>
+          <label>当前密码<input name="currentPassword" type="password" required minlength="6" maxlength="64" autocomplete="current-password"></label>
+          <label>动态码或恢复码<input name="code" type="text" required maxlength="25" autocomplete="one-time-code" placeholder="6 位动态码或恢复码"></label>
+          <button class="auth-profile-action" type="submit">停用动态验证</button>
+          <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
+        </form>
+        <div data-totp-recovery hidden>
+          <p><strong>请立即保存这些一次性恢复码。</strong>每个恢复码只能使用一次，离开此页后不再显示。</p>
+          <pre class="auth-recovery-codes" data-totp-recovery-codes></pre>
+          <button class="auth-profile-action" type="button" data-totp-recovery-done>我已保存恢复码</button>
+        </div>
+      </div>
       <div class="auth-session-menu-actions"><button type="button" data-session-cancel>返回</button><button type="button" data-session-logout>退出登录</button></div>
     </section>`;
   root.append(aside);
@@ -82,6 +115,12 @@ export function createProfileCenter({
   const nameConfirmation = aside.querySelector('[data-name-confirm]');
   const nameConfirmButton = aside.querySelector('[data-name-confirm-submit]');
   const passwordForm = aside.querySelector('[data-profile-panel="password"]');
+  const totpStartForm = aside.querySelector('[data-totp-start-form]');
+  const totpEnableForm = aside.querySelector('[data-totp-enable-form]');
+  const totpDisableForm = aside.querySelector('[data-totp-disable-form]');
+  const totpRecoveryBox = aside.querySelector('[data-totp-recovery]');
+  let totpPending = null;
+  let totpRecovery = [];
   let current = null;
   let activeTab = 'invite';
   let refreshSequence = 0;
@@ -99,6 +138,16 @@ export function createProfileCenter({
     if (!value) return '有效期：直至使用或主动轮换。';
     const time = new Date(value).getTime();
     return Number.isFinite(time) ? `有效期至：${new Date(time).toLocaleString('zh-CN')}。` : '有效期：暂未提供。';
+  }
+
+  function renderTotp() {
+    const enabled = Boolean(current?.totpEnabled);
+    const recovering = totpRecovery.length > 0;
+    if (enabled && !recovering) totpPending = null;
+    totpStartForm.hidden = enabled || Boolean(totpPending) || recovering;
+    totpEnableForm.hidden = enabled || !totpPending || recovering;
+    totpDisableForm.hidden = !enabled || recovering;
+    totpRecoveryBox.hidden = !recovering;
   }
 
   function setSession(next, { preserveRefresh = false } = {}) {
@@ -123,6 +172,7 @@ export function createProfileCenter({
     inviteExpiry.textContent = inviteExpiryText(current.inviteExpiresAt);
     copyButton.disabled = !current.inviteCode;
     if (document.activeElement !== nameForm.elements.displayName) nameForm.elements.displayName.value = current.user.name;
+    renderTotp();
   }
 
   function setConnection(state) {
@@ -218,7 +268,7 @@ export function createProfileCenter({
   aside.querySelector('.auth-profile-tabs').addEventListener('keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    const tabs = ['invite', 'name', 'password'];
+    const tabs = ['invite', 'name', 'password', 'totp'];
     const offset = event.key === 'ArrowRight' ? 1 : -1;
     setTab(tabs[(tabs.indexOf(activeTab) + offset + tabs.length) % tabs.length], true);
   }, { signal });
@@ -322,6 +372,84 @@ export function createProfileCenter({
     });
   }, { signal });
 
+  totpStartForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const currentPassword = totpStartForm.elements.currentPassword.value;
+    if (!currentPassword) {
+      setStatus(totpStartForm, '请输入当前密码。');
+      focus(totpStartForm.elements.currentPassword);
+      return;
+    }
+    runForm(totpStartForm, async (sequence) => {
+      const enrollment = await onSetupTotp(currentPassword);
+      const { toDataURL } = await import('qrcode');
+      const qr = await toDataURL(enrollment.otpauthUrl, { width: 220, margin: 1 });
+      if (sequence !== uiSequence) return;
+      totpPending = enrollment;
+      totpEnableForm.querySelector('[data-totp-qr]').src = qr;
+      totpEnableForm.querySelector('[data-totp-secret]').textContent = enrollment.secret;
+      totpStartForm.reset();
+      renderTotp();
+      focus(totpEnableForm.elements.code);
+    });
+  }, { signal });
+
+  totpEnableForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const code = totpEnableForm.elements.code.value.trim();
+    if (!code) {
+      setStatus(totpEnableForm, '请输入 6 位动态码。');
+      focus(totpEnableForm.elements.code);
+      return;
+    }
+    runForm(totpEnableForm, async (sequence) => {
+      const result = await onEnableTotp(code);
+      if (sequence !== uiSequence) return;
+      totpPending = null;
+      totpRecovery = result.recoveryCodes;
+      totpEnableForm.reset();
+      setSession(result.session);
+      totpRecoveryBox.querySelector('[data-totp-recovery-codes]').textContent = result.recoveryCodes.join('\n');
+      renderTotp();
+      focus(aside.querySelector('[data-totp-recovery-done]'));
+    });
+  }, { signal });
+
+  totpDisableForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const currentPassword = totpDisableForm.elements.currentPassword.value;
+    const code = totpDisableForm.elements.code.value.trim();
+    if (!currentPassword || !code) {
+      setStatus(totpDisableForm, '请输入当前密码和动态码或恢复码。');
+      focus(!currentPassword ? totpDisableForm.elements.currentPassword : totpDisableForm.elements.code);
+      return;
+    }
+    runForm(totpDisableForm, async (sequence) => {
+      const next = await onDisableTotp({ currentPassword, code });
+      if (sequence !== uiSequence) return;
+      totpDisableForm.reset();
+      setSession(next);
+      setStatus(totpStartForm, '动态验证已停用。', 'success');
+      focus(totpStartForm.elements.currentPassword);
+    });
+  }, { signal });
+
+  aside.querySelector('[data-totp-setup-cancel]').addEventListener('click', () => {
+    uiSequence += 1;
+    totpPending = null;
+    totpEnableForm.reset();
+    totpEnableForm.querySelector('[data-totp-qr]').removeAttribute('src');
+    totpEnableForm.querySelector('[data-totp-secret]').textContent = '';
+    renderTotp();
+  }, { signal });
+
+  aside.querySelector('[data-totp-recovery-done]').addEventListener('click', () => {
+    totpRecovery = [];
+    totpRecoveryBox.querySelector('[data-totp-recovery-codes]').textContent = '';
+    renderTotp();
+    setStatus(totpDisableForm, '恢复码已保存，请妥善保管。', 'success');
+  }, { signal });
+
   inviteForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const currentPassword = inviteForm.elements.currentPassword.value;
@@ -380,7 +508,7 @@ export function createProfileCenter({
     closeMenu();
     aside.hidden = true;
     aside.querySelectorAll('[data-session-group], [data-session-name], [data-session-menu-name], [data-session-menu-group]').forEach((node) => { node.textContent = ''; });
-    [nameForm, passwordForm, inviteForm].forEach((form) => {
+    [nameForm, passwordForm, inviteForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
       form.reset();
       form.setAttribute('aria-busy', 'false');
       form.querySelectorAll('input, button').forEach((control) => { control.disabled = false; });
@@ -388,6 +516,12 @@ export function createProfileCenter({
     });
     nameConfirmation.querySelector('[data-name-confirm-value]').textContent = '';
     aside.querySelectorAll('[data-profile-rule]').forEach((node) => { node.dataset.met = 'false'; });
+    totpPending = null;
+    totpRecovery = [];
+    totpEnableForm.querySelector('[data-totp-qr]').removeAttribute('src');
+    totpEnableForm.querySelector('[data-totp-secret]').textContent = '';
+    totpRecoveryBox.querySelector('[data-totp-recovery-codes]').textContent = '';
+    renderTotp();
     code.textContent = '';
     inviteExpiry.textContent = '';
     inviteStatus.textContent = '';

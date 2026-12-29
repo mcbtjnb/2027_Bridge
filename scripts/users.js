@@ -390,6 +390,7 @@ async function main() {
         user.salt = credentials.salt;
         user.keyHash = credentials.keyHash;
         user.kdf = credentials.kdf;
+        delete user.totpPending;
         draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
         return { name: user.name, id: user.id };
       });

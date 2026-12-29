@@ -160,7 +160,9 @@ async function deploy() {
   }
   const resetPassword = !existing && Boolean(account) && !process.env.DB_PASSWORD;
   const password = existingPassword || process.env.DB_PASSWORD || `Bp1!${randomBytes(21).toString('base64url')}`;
+  const totpKey = existing?.environmentVariables?.TOTP_KEY || randomBytes(32).toString('hex');
   secrets.add(password);
+  secrets.add(totpKey);
   const zipFile = await buildZip();
   await ensureDatabase(rds, password, resetPassword);
   const dbConfig = {
@@ -199,6 +201,7 @@ async function deploy() {
       PORT: '9000',
       TRUST_PROXY: '1',
       ALLOWED_ORIGINS: PAGES_ORIGIN,
+      TOTP_KEY: totpKey,
       DB_HOST: dbConfig.host,
       DB_PORT: '3306',
       DB_USER: DB_USER,

@@ -18,7 +18,7 @@
 - 两种展示：三维小屋展示最近 8 张，完整贺卡墙展示本组全部记录。
 - 会话恢复：刷新后自动登录；支持退出、会话失效处理和移动端布局。
 
-前端运行时依赖 Three.js；后端使用 Node.js 内置模块和 `mysql2`。本地开发默认使用 JSON 文件存储，设置 `DB_HOST` 后切换为 MySQL，阿里云函数计算（FC）生产部署使用现有 RDS。
+前端运行时依赖 Three.js；后端使用 Node.js 内置模块、`mysql2` 和 `otpauth`。本地开发默认使用 JSON 文件存储，设置 `DB_HOST` 后切换为 MySQL，阿里云函数计算（FC）生产部署使用现有 RDS。Authenticator 二维码由本地 `qrcode` 模块按需生成，不调用第三方二维码服务。
 
 ## 项目位置与组成
 
@@ -137,7 +137,7 @@ gh variable set VITE_API_ORIGIN --repo mcbtjnb/2027_Bridge --body "https://<函�
 gh workflow run "Deploy Pages" --repo mcbtjnb/2027_Bridge --ref main
 ```
 
-部署打包只包含后端源码和生产依赖，不包含 `.git`、本地数据、审计报告、前端 `src/` 或部署 SDK。重复部署复用函数中已有的数据库凭据；函数尚不存在而专用账号已存在时，脚本会重置该专用账号密码以恢复中断的首次部署，不会重置其他项目账号。
+部署打包只包含后端源码和生产依赖，不包含 `.git`、本地数据、审计报告、前端 `src/` 或部署 SDK。重复部署复用函数中已有的数据库凭据和 `TOTP_KEY`；函数尚不存在而专用账号已存在时，脚本会重置该专用账号密码以恢复中断的首次部署，不会重置其他项目账号。
 
 数据库环境变量为 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_NAME`。`ALLOWED_ORIGINS` 是逗号分隔的精确 Origin 白名单，本项目为 `https://mcbtjnb.github.io`，不包含页面路径。API 支持 OPTIONS 预检和 `Authorization` / `Content-Type` 请求头；其他跨站 Origin 会被拒绝。
 
@@ -217,6 +217,26 @@ localStorage 按源隔离。`localhost` 与 `127.0.0.1`、不同端口和不同�
 - 修改用户名需符合长度和全站唯一规则。第一次点击会展示待确认的新用户名，第二次点击“确认修改”才保存，取消不会提交；登录名与贺卡署名仍然独立。
 - 输入原密码、新密码和确认新密码来修改密码。新密码使用上述强度规则；修改成功后轮换当前邀请码，并使包括当前 token 在内的全部旧会话 token 失效：服务端签发新 token，当前设备自动保存并继续使用（保持登录），其他设备退出登录。
 - 在邀请码页输入当前密码并点击“主动轮换邀请码”，可立即作废旧码并生成有效期 30 天的新码。
+
+### TOTP 双因素验证
+
+个人中心的“动态验证”页支持 Microsoft Authenticator 等标准 TOTP 应用：
+
+1. 输入当前密码，获取二维码和手动账号密钥。
+2. 使用 Authenticator 扫码，输入当前 6 位动态码确认启用。
+3. 保存页面只展示一次的 8 个恢复码；每个恢复码只能使用一次。
+4. 启用后登录先验证密码，再验证动态码或恢复码；动态码挑战 5 分钟内有效，正式会话在验证成功后才签发。
+5. 停用需要同时验证密码和动态码，也可使用恢复码。启用、停用及修改密码都会撤销旧会话。
+
+TOTP 使用 30 秒时间窗口，服务端允许相邻一个窗口并记录最后使用的计数，拒绝同一动态码重放；恢复码只保存 SHA-256 哈希。连续 5 次错误动态码会使当前挑战失效，登录和动态验证接口另有限流。密钥使用 AES-256-GCM 加密后保存，临时设置记录 10 分钟后失效。
+
+`TOTP_KEY` 是用于加密 TOTP 密钥的 32 字节随机十六进制密钥。`scripts/deploy-fc.js` 首次部署自动生成，后续部署复用 FC 中已有值，请勿更换或提交到公开仓库。本地需要测试动态验证时可设置：
+
+```bash
+TOTP_KEY=<64 位十六进制密钥> npm run dev
+```
+
+未启用 TOTP 的账号继续使用原用户名和密码登录，不受影响。修改密码会清除未完成的设置，但保留已启用的 TOTP；恢复码不再重复展示，丢失后只能通过其他有效恢复码或管理员重置流程处理。
 
 ## 用户管理
 
@@ -316,12 +336,15 @@ Authorization: Bearer <token>
 | 方法与路径 | 功能 | 成功响应 |
 | --- | --- | --- |
 | `POST /api/register` | 使用 `{inviteCode, displayName, password, confirmPassword}` 注册（邀请码须在 30 天有效期内） | `201 {user, group}`，不返回 token |
-| `POST /api/session` | 使用 `{displayName, password}` 登录已有用户 | `{token, user, group, inviteCode, inviteExpiresAt, cards}`（token 有效期 7 天） |
+| `POST /api/session` | 使用 `{displayName, password}` 登录；启用 TOTP 时改传 `{preAuthToken, code}` 完成第二步 | 完整会话 `{token, user, group, inviteCode, inviteExpiresAt, totpEnabled, cards}`，或 `{mfaRequired:true, preAuthToken}` |
 | `GET /api/session` | 恢复会话并获取当前邀请码 | `{user, group, inviteCode, inviteExpiresAt, cards}` |
 | `DELETE /api/session` | 注销当前 token | `204` |
 | `PATCH /api/profile` | 使用 `{displayName}` 修改用户名 | 最新会话资料 |
 | `PUT /api/profile/password` | 使用 `{currentPassword, password, confirmPassword}` 改密 | 最新会话资料与轮换后的新 token；全部旧 token 与旧邀请码失效 |
 | `POST /api/profile/invite` | 使用 `{currentPassword}` 主动轮换邀请码 | 最新会话资料与新邀请码 |
+| `POST /api/profile/totp` | 使用 `{currentPassword}` 创建临时 TOTP 设置 | `{secret, otpauthUrl}` |
+| `PUT /api/profile/totp` | 使用 `{code}` 启用 TOTP | 新 token、最新会话资料及 8 个一次性恢复码 |
+| `DELETE /api/profile/totp` | 使用 `{currentPassword, code}` 停用 TOTP，code 可为恢复码 | 新 token 与最新会话资料 |
 | `GET /api/cards` | 获取当前分组贺卡 | `{cards}` |
 | `POST /api/cards` | 投递贺卡，支持 `clientId` 幂等 | `201 {card}`；重复键为 `200`，同键异载荷为 `409` |
 | `GET /api/events` | 订阅当前分组 SSE | 含初始快照的 `ready`、单卡增量的 `card` 事件 |
@@ -433,7 +456,8 @@ bridge/
 ├── vite.config.js               # Vite 构建、回环监听、fs.deny 和 /api 代理
 ├── server.js                    # 注册、会话、个人资料、贺卡、SSE 和静态服务
 ├── server/
-│   └── store.js                 # 密码、邀请码、数据校验、迁移与原子持久化
+│   ├── store.js                 # 密码、邀请码、数据校验、迁移与原子持久化
+│   └── totp.js                  # TOTP 密钥加解密、动态码校验和恢复码生成
 ├── scripts/
 │   ├── dev.js                   # 默认回环同时启动并管理 API 与 Vite，处理退出信号清理
 │   ├── users.js                 # 离线添加、重置密码、查看和移除预登记用户
@@ -509,6 +533,7 @@ bridge/
 ```bash
 node --check server.js
 node --check server/store.js
+node --check server/totp.js
 node --check scripts/dev.js
 node --check scripts/users.js
 node --check scripts/deploy-fc.js
@@ -536,5 +561,6 @@ npm run build
 7. 默认地址按时间锁定；`?new-year-preview=1` 可在本机提前打开贺卡墙并启动烟花，检查桥梁与城市遮挡效果。
 8. 超过 8 张时，三维小屋展示最新 8 张，完整页展示本组全部记录。
 9. 手机竖屏、软键盘和“减少动态效果”开启时，注册、登录、个人中心、编辑、确认和投递仍可完成。
+10. 启用 TOTP 后旧会话失效；密码正确但未提供动态码不会创建正式会话；错误动态码、重放的动态码和已使用恢复码均被拒绝；停用后恢复普通密码登录。
 
 构建时 Three.js 核心分包可能出现超过 500 kB 的 Vite 提示；这是体积提示，不是构建错误。

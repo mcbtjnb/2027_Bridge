@@ -11,6 +11,7 @@ const DESCRIPTIONS = {
   inviteCode: '邀请码只能使用一次，注册后加入邀请人所在分组',
   newPassword: '8–64 位，同时包含大写字母、小写字母和数字',
   confirmPassword: '再次输入设置的密码',
+  totpCode: '输入 Authenticator 中的 6 位动态码，或一次性恢复码',
 };
 const DEFAULT_DESCRIPTIONS = {
   login: DESCRIPTIONS.displayName,
@@ -42,6 +43,9 @@ export function createAuthUI({
   onRefreshSession,
   onUpdateProfile,
   onUpdatePassword,
+  onSetupTotp,
+  onEnableTotp,
+  onDisableTotp,
   onRotateInvite,
   onEntered = () => {},
 } = {}) {
@@ -70,6 +74,12 @@ export function createAuthUI({
               <span class="auth-control"><input name="displayName" type="text" required maxlength="20" autocomplete="username" placeholder="输入用户名" aria-describedby="auth-displayName-description"></span>
             </label>
             ${passwordField('password', '密码', 'current-password', true)}
+            <label class="auth-field" data-mfa-field hidden>
+              <span class="auth-row-frame" aria-hidden="true"></span>
+              <span class="auth-field-label">动态码</span>
+              <span class="auth-control"><input name="totpCode" type="text" maxlength="25" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="6 位动态码或恢复码" aria-describedby="auth-totpCode-description"></span>
+            </label>
+            <button class="auth-mode-switch" type="button" data-mfa-cancel hidden>返回密码登录</button>
             <div class="auth-description-wrap"><p class="auth-description" id="auth-displayName-description" data-description>${DESCRIPTIONS.displayName}</p><p class="auth-message" role="alert" aria-live="polite" hidden></p></div>
             <div class="auth-actions"><button class="auth-submit" type="submit" disabled><span class="auth-submit-copy"><strong data-submit-label>进入</strong></span><span class="auth-loading-ring" aria-hidden="true"></span></button></div>
             <div class="auth-secondary-links"><button class="auth-mode-switch" type="button" data-show-register>新用户？（使用邀请码注册）</button><button class="auth-mode-switch" type="button" data-show-recovery>忘记密码或用户名</button></div>
@@ -106,7 +116,7 @@ export function createAuthUI({
     </section>`;
   root.append(gate);
 
-  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onRotateInvite });
+  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite });
   const forms = {
     login: gate.querySelector('.auth-login-form'),
     register: gate.querySelector('.auth-register-form'),
@@ -116,6 +126,9 @@ export function createAuthUI({
     login: Object.fromEntries(['displayName', 'password'].map((name) => [name, forms.login.elements[name]])),
     register: Object.fromEntries(['inviteCode', 'displayName', 'newPassword', 'confirmPassword'].map((name) => [name, forms.register.elements[name]])),
   };
+  fields.login.totpCode = forms.login.elements.totpCode;
+  const mfaField = forms.login.querySelector('[data-mfa-field]');
+  const mfaCancelButton = forms.login.querySelector('[data-mfa-cancel]');
   for (const [name, form] of Object.entries(forms)) {
     const descriptionId = `auth-${name}-description`;
     form.querySelector('[data-description]').id = descriptionId;
@@ -125,12 +138,34 @@ export function createAuthUI({
   let mode = 'login';
   let open = true;
   let pending = true;
+  let pendingMfaToken = null;
   let hideTimer = null;
   let submitSequence = 0;
   let descriptionAnimation = null;
 
   function activeForm() { return forms[mode]; }
   function activeSubmit() { return activeForm().querySelector('.auth-submit'); }
+
+  function resetMfaStep() {
+    pendingMfaToken = null;
+    fields.login.displayName.closest('label').hidden = false;
+    fields.login.password.closest('label').hidden = false;
+    mfaField.hidden = true;
+    mfaCancelButton.hidden = true;
+    fields.login.totpCode.value = '';
+  }
+
+  function showMfaStep(token) {
+    pendingMfaToken = token;
+    fields.login.displayName.closest('label').hidden = true;
+    fields.login.password.closest('label').hidden = true;
+    mfaField.hidden = false;
+    mfaCancelButton.hidden = false;
+    fields.login.totpCode.value = '';
+    forms.login.querySelector('[data-submit-label]').textContent = '验证并进入';
+    setMessage('密码已验证，请输入 Authenticator 中的动态码或一次性恢复码。', 'success');
+    focus(fields.login.totpCode);
+  }
 
   function setDescription(text) {
     const description = activeForm().querySelector('[data-description]');
@@ -171,7 +206,9 @@ export function createAuthUI({
     activeForm().setAttribute('aria-busy', String(value));
     activeForm().querySelectorAll('input, button').forEach((control) => { control.disabled = value; });
     const submitLabel = activeForm().querySelector('[data-submit-label]');
-    if (submitLabel) submitLabel.textContent = value ? label || (mode === 'login' ? '正在进入' : '正在注册') : mode === 'login' ? '进入' : '注册';
+    if (submitLabel) submitLabel.textContent = value
+      ? label || (mode === 'login' ? (pendingMfaToken ? '正在验证动态码' : '正在进入') : '正在注册')
+      : mode === 'login' ? (pendingMfaToken ? '验证并进入' : '进入') : '注册';
     status.textContent = value ? label || '正在连接邮局服务' : '';
     if (value) setDescription(label || '正在连接邮局服务');
     else setDescription(DESCRIPTIONS[document.activeElement?.name] || DEFAULT_DESCRIPTIONS[mode]);
@@ -186,6 +223,7 @@ export function createAuthUI({
   }
 
   function setMode(next, message = '', messageType = 'error') {
+    if (next !== 'login') resetMfaStep();
     mode = next;
     gate.dataset.mode = mode;
     Object.entries(forms).forEach(([name, form]) => { form.hidden = name !== mode; });
@@ -206,6 +244,7 @@ export function createAuthUI({
     gate.removeAttribute('aria-hidden');
     gate.classList.remove('is-leaving');
     profile.hide();
+    resetMfaStep();
     fields.login.displayName.value = profileData?.displayName || '';
     forms.login.reset();
     if (profileData?.displayName) fields.login.displayName.value = profileData.displayName;
@@ -230,6 +269,13 @@ export function createAuthUI({
     }, 520);
   }
 
+  mfaCancelButton.addEventListener('click', () => {
+    if (pending) return;
+    resetMfaStep();
+    fields.login.password.value = '';
+    setMode('login');
+  }, { signal });
+
   gate.querySelector('[data-show-register]').addEventListener('click', () => {
     if (!pending) setMode('register');
   }, { signal });
@@ -245,22 +291,42 @@ export function createAuthUI({
     if (pending) return;
     const displayName = fields.login.displayName.value.trim();
     const password = fields.login.password.value;
-    if (!displayName || !password) {
+    const code = fields.login.totpCode.value.trim();
+    if (pendingMfaToken && !code) {
+      setMessage('请输入动态码或一次性恢复码。');
+      focus(fields.login.totpCode);
+      return;
+    }
+    if (!pendingMfaToken && (!displayName || !password)) {
       setMessage('请填写用户名和密码。');
       focus(!displayName ? fields.login.displayName : fields.login.password);
       return;
     }
     const sequence = ++submitSequence;
     setMessage();
-    setPending(true, '正在进入');
+    setPending(true, pendingMfaToken ? '正在验证动态码' : '正在进入');
     try {
-      const current = await onLogin({ displayName, password });
-      if (sequence === submitSequence) completeLogin(current);
+      const details = pendingMfaToken ? { preAuthToken: pendingMfaToken, code } : { displayName, password };
+      const current = await onLogin(details);
+      if (sequence !== submitSequence) return;
+      if (current.mfaRequired) {
+        setPending(false);
+        showMfaStep(current.preAuthToken);
+      } else {
+        pendingMfaToken = null;
+        completeLogin(current);
+      }
     } catch (error) {
       if (sequence !== submitSequence) return;
+      if (error.code === 'MFA_CHALLENGE_INVALID') {
+        resetMfaStep();
+        fields.login.password.value = '';
+        setMode('login', error.message);
+        return;
+      }
       setPending(false);
       setMessage(error.message || '连接失败，请稍后重试。');
-      focus(error.status === 403 ? fields.login.password : activeSubmit());
+      focus(pendingMfaToken ? fields.login.totpCode : error.status === 403 ? fields.login.password : activeSubmit());
     }
   }, { signal });
 

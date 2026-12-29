@@ -22,6 +22,7 @@ import {
   formatInviteCode,
   generateInviteCode,
 } from './server/store.js';
+import { createTotpPending, createTotpRecord, consumeTotpCode, validTotpCodeFormat } from './server/totp.js';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
@@ -208,6 +209,9 @@ function validateDisplayName(value) {
 }
 
 function validateSessionInput(value) {
+  if (isObject(value) && typeof value.preAuthToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.preAuthToken) && validTotpCodeFormat(value.code)) {
+    return { preAuthToken: value.preAuthToken, code: value.code };
+  }
   const displayName = validateDisplayName(value);
   if (!isValidPassword(value.password)) throw badInput('密码长度须为 6–64 字');
   return { displayName, password: value.password };
@@ -310,7 +314,7 @@ function credentialVersion(user) {
 
 function currentIdentity(state, tokenHash) {
   const session = state.sessions.find((item) => item.tokenHash === tokenHash);
-  if (!session || session.expiresAt <= Date.now()) return null;
+  if (!session || session.mfaPending || session.expiresAt <= Date.now()) return null;
   const user = state.users.find((item) => item.id === session.userId);
   const group = state.groups.find((item) => item.id === session.groupId);
   if (!user || !group || user.groupId !== group.id) return null;
@@ -517,6 +521,7 @@ function sessionPayload(state, userId, groupId) {
     group: { id: group.id, name: group.name },
     inviteCode: formatInviteCode(user.inviteCode),
     inviteExpiresAt: inviteExpiresAt(user),
+    totpEnabled: Boolean(user.totp),
     cards: groupCards(state, groupId),
   };
 }
@@ -554,6 +559,29 @@ function createSession(draft, user) {
   });
   capSessions(draft, tokenHash);
   return { token, userId: user.id, groupId: user.groupId };
+}
+
+function createMfaChallenge(draft, user) {
+  const token = randomBytes(32).toString('base64url');
+  const tokenHash = sha256(token);
+  const now = Date.now();
+  draft.sessions = draft.sessions.filter((session) => !session.mfaPending || (session.userId !== user.id && session.expiresAt > now));
+  const excess = draft.sessions.filter((session) => session.mfaPending).length - 99;
+  if (excess > 0) {
+    const remove = new Set(draft.sessions.filter((session) => session.mfaPending)
+      .sort((a, b) => a.createdAt - b.createdAt).slice(0, excess).map((session) => session.tokenHash));
+    draft.sessions = draft.sessions.filter((session) => !remove.has(session.tokenHash));
+  }
+  draft.sessions.push({
+    tokenHash,
+    userId: user.id,
+    groupId: user.groupId,
+    createdAt: now,
+    expiresAt: now + 5 * 60 * 1000,
+    mfaPending: true,
+    attempts: 0,
+  });
+  return token;
 }
 
 function capInvitations(draft) {
@@ -1003,6 +1031,32 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             if (req.method === 'POST') {
               consumeIp(req, 'login', 30);
               const input = validateSessionInput(await readJson(req, context));
+              if (input.preAuthToken) {
+                const tokenHash = sha256(input.preAuthToken);
+                const scopedKey = tokenKey(tokenHash, 'mfa');
+                authLimiter.consume(scopedKey, 8, 60_000);
+                req.authRateKeys = [ipKey(req, 'login'), scopedKey];
+                const outcome = await mutate(context, (draft) => {
+                  const challenge = draft.sessions.find((session) => session.mfaPending && session.tokenHash === tokenHash);
+                  if (!challenge || challenge.expiresAt <= Date.now()) {
+                    throw new HttpError(401, 'MFA_CHALLENGE_INVALID', '动态码验证已过期，请重新输入密码');
+                  }
+                  const user = draft.users.find((item) => item.id === challenge.userId);
+                  if (!user || !user.totp) throw new HttpError(401, 'MFA_CHALLENGE_INVALID', '动态码验证已过期，请重新输入密码');
+                  if (!consumeTotpCode(user, input.code)) {
+                    challenge.attempts += 1;
+                    if (challenge.attempts >= 5) draft.sessions = draft.sessions.filter((session) => session.tokenHash !== tokenHash);
+                    return { valid: false };
+                  }
+                  draft.sessions = draft.sessions.filter((session) => session.tokenHash !== tokenHash);
+                  return { valid: true, ...createSession(draft, user) };
+                });
+                if (!outcome.valid) throw new HttpError(403, 'TOTP_INVALID', '动态码或恢复码错误');
+                clearAuthFailures(req);
+                securityLog('login', 'mfa_success', req, outcome.userId);
+                sendJson(res, 200, { token: outcome.token, ...sessionPayload(store.state, outcome.userId, outcome.groupId) });
+                return;
+              }
               const normalizedName = normalizeName(input.displayName);
               const scopedKey = nameKey(req, input.displayName, 'login');
               authLimiter.consume(scopedKey, 8, 60_000);
@@ -1022,6 +1076,19 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (matchedIds.length > 1) throw new HttpError(409, 'CONFLICT', '同名用户密码冲突，请联系管理员处理');
               const matchedUserId = matchedIds[0];
               const matchedUser = candidates.find((user) => user.id === matchedUserId);
+              if (matchedUser.totp) {
+                const preAuthToken = await mutate(context, (draft) => {
+                  const user = draft.users.find((item) => item.id === matchedUserId);
+                  if (!user || credentialVersion(user) !== credentialVersion(matchedUser)) {
+                    throw new HttpError(403, 'FORBIDDEN', '用户名或密码错误');
+                  }
+                  return createMfaChallenge(draft, user);
+                });
+                clearAuthFailures(req);
+                securityLog('login', 'mfa_required', req, matchedUserId);
+                sendJson(res, 200, { mfaRequired: true, preAuthToken });
+                return;
+              }
               assertConnected(context);
               const { token, userId, groupId } = await mutate(context, (draft) => {
                 const user = draft.users.find((item) => item.id === matchedUserId);
@@ -1106,6 +1173,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               user.salt = credentials.salt;
               user.keyHash = credentials.keyHash;
               if (credentials.kdf) user.kdf = credentials.kdf;
+              delete user.totpPending;
               const now = Date.now();
               rotateInvite(user, draft.users, draft.invitations, now);
               draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
@@ -1140,6 +1208,87 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             clearAuthFailures(req);
             securityLog('invite_rotate', 'success', req);
             sendJson(res, 200, sessionPayload(store.state, auth.user.id, auth.group.id));
+            return;
+          }
+
+          case '/api/profile/totp': {
+            req.auditEvent = `totp_${req.method === 'POST' ? 'setup' : req.method === 'PUT' ? 'enable' : 'disable'}`;
+            if (!['POST', 'PUT', 'DELETE'].includes(req.method)) throw methodNotAllowed(['POST', 'PUT', 'DELETE']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'totp', 10);
+            req.authRateKeys = [tokenKey(auth.tokenHash, 'totp'), ipKey(req, 'totp')];
+            req.authFailureLimiter = writeLimiter;
+            const input = await readJson(req, context);
+            if (req.method === 'POST') {
+              if (auth.user.totp) throw new HttpError(409, 'TOTP_ALREADY_ENABLED', '动态验证已启用');
+              if (!isObject(input) || !isValidPassword(input.currentPassword)) throw badInput('原密码格式不正确');
+              if (!await scrypt(context, () => verifyPassword(input.currentPassword, auth.user.salt, auth.user.keyHash, auth.user.kdf))) {
+                throw new HttpError(403, 'INCORRECT_PASSWORD', '原密码错误');
+              }
+              const enrollment = createTotpPending(auth.user.name);
+              await mutate(context, (draft) => {
+                const { user } = assertDraftAuth(draft, auth);
+                if (user.totp) throw new HttpError(409, 'TOTP_ALREADY_ENABLED', '动态验证已启用');
+                user.totpPending = enrollment.pending;
+                return null;
+              });
+              clearAuthFailures(req);
+              securityLog('totp_setup', 'success', req);
+              sendJson(res, 200, { secret: enrollment.secret, otpauthUrl: enrollment.otpauthUrl });
+              return;
+            }
+            if (req.method === 'PUT') {
+              if (!isObject(input) || !validTotpCodeFormat(input.code)) throw badInput('动态码格式不正确');
+              const result = await mutate(context, (draft) => {
+                const { user } = assertDraftAuth(draft, auth);
+                if (user.totp) throw new HttpError(409, 'TOTP_ALREADY_ENABLED', '动态验证已启用');
+                if (!user.totpPending) throw new HttpError(409, 'TOTP_SETUP_REQUIRED', '请先获取动态码设置二维码');
+                let setup;
+                try {
+                  setup = createTotpRecord(user.totpPending, input.code);
+                } catch (error) {
+                  if (error.expose) throw new HttpError(error.status, error.code, error.message);
+                  throw error;
+                }
+                if (!setup) throw new HttpError(403, 'TOTP_INVALID', '动态码错误');
+                user.totp = setup.record;
+                delete user.totpPending;
+                draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
+                return { ...createSession(draft, user), recoveryCodes: setup.recoveryCodes };
+              });
+              for (const client of [...sseClients]) {
+                if (client.userId === auth.user.id) closeSse(client);
+              }
+              clearAuthFailures(req);
+              securityLog('totp_enable', 'success', req);
+              sendJson(res, 200, {
+                token: result.token,
+                ...sessionPayload(store.state, result.userId, result.groupId),
+                recoveryCodes: result.recoveryCodes,
+              });
+              return;
+            }
+            if (!isObject(input) || !isValidPassword(input.currentPassword) || !validTotpCodeFormat(input.code)) {
+              throw badInput('密码或动态码格式不正确');
+            }
+            if (!await scrypt(context, () => verifyPassword(input.currentPassword, auth.user.salt, auth.user.keyHash, auth.user.kdf))) {
+              throw new HttpError(403, 'INCORRECT_PASSWORD', '原密码错误');
+            }
+            const { token, userId, groupId } = await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              if (!user.totp) throw new HttpError(404, 'TOTP_NOT_ENABLED', '动态验证尚未启用');
+              if (!consumeTotpCode(user, input.code)) throw new HttpError(403, 'TOTP_INVALID', '动态码或恢复码错误');
+              delete user.totp;
+              delete user.totpPending;
+              draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
+              return createSession(draft, user);
+            });
+            for (const client of [...sseClients]) {
+              if (client.userId === auth.user.id) closeSse(client);
+            }
+            clearAuthFailures(req);
+            securityLog('totp_disable', 'success', req);
+            sendJson(res, 200, { token, ...sessionPayload(store.state, userId, groupId) });
             return;
           }
 

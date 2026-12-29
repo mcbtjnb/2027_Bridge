@@ -290,6 +290,7 @@ function init() {
     onLogin: async (details) => {
       const current = await cardSession.login(details);
       if (!current) throw new Error('页面正在关闭，请稍后重试');
+      if (current.mfaRequired) return current;
       enterSession(current);
       return current;
     },
@@ -301,6 +302,9 @@ function init() {
       return current;
     },
     onUpdatePassword: (details) => cardSession.updatePassword(details),
+    onSetupTotp: (currentPassword) => cardSession.setupTotp(currentPassword),
+    onEnableTotp: (code) => cardSession.enableTotp(code),
+    onDisableTotp: (details) => cardSession.disableTotp(details),
     onRotateInvite: (currentPassword) => cardSession.rotateInvite(currentPassword),
     onLogout: () => {
       cardSession.logout();

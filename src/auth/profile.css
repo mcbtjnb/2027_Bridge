@@ -25,7 +25,7 @@
 
 .auth-profile-tabs {
   display: grid;
-  grid-template-columns: .8fr 1.1fr 1fr;
+  grid-template-columns: .8fr 1.1fr 1fr .9fr;
   border-bottom: 1px solid rgb(184 216 227 / 15%);
 }
 .auth-profile-tabs button {
@@ -137,6 +137,10 @@
 .auth-profile-rules span[data-met="true"]::before { background: #8eb7ca; }
 .auth-profile-suggestion { grid-column: 1 / -1; }
 .auth-session-menu-actions { margin-top: 2px; padding-top: 18px; border-top: 1px solid rgb(184 216 227 / 12%); }
+.auth-totp-qr { display: block; max-width: 100%; height: auto; margin: 0 auto 16px; background: #fff; }
+.auth-totp-secret { display: block; margin-bottom: 18px; color: #c4d6de; font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; user-select: all; }
+.auth-recovery-codes { padding: 14px; color: #dce9ed; background: rgb(153 199 215 / 5%); font-size: 11px; line-height: 1.8; white-space: pre-wrap; user-select: all; }
+[data-totp-setup-cancel] { width: 100%; min-height: 38px; margin-top: 8px; border: 1px solid rgb(184 216 227 / 17%); color: #a9bdc6; background: transparent; font-size: 11px; cursor: pointer; }
 
 @keyframes auth-profile-panel-in {
   from { opacity: 0; transform: translateX(8px); }

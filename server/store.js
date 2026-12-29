@@ -217,6 +217,16 @@ function checkUsers(users, groupIds, version) {
         user.inviteExpiresAt !== user.inviteCreatedAt + INVITE_TTL_MS)) {
       throw new Error('用户邀请码有效期无效');
     }
+    if (hasOwn(user, 'totp') && (!isObject(user.totp) || typeof user.totp.secret !== 'string' ||
+        user.totp.secret.length < 64 || user.totp.secret.length > 2048 || !isValidTimestamp(user.totp.enabledAt) ||
+        !Number.isInteger(user.totp.lastCounter) || user.totp.lastCounter < -1 || !Array.isArray(user.totp.recoveryHashes) ||
+        user.totp.recoveryHashes.length > 8 || user.totp.recoveryHashes.some((hash) => typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)))) {
+      throw new Error('用户 TOTP 记录无效');
+    }
+    if (hasOwn(user, 'totpPending') && (!isObject(user.totpPending) || typeof user.totpPending.secret !== 'string' ||
+        user.totpPending.secret.length < 64 || user.totpPending.secret.length > 2048 || !isValidTimestamp(user.totpPending.createdAt))) {
+      throw new Error('用户 TOTP 设置记录无效');
+    }
     userIds.add(user.id);
     usersById.set(user.id, user);
   }
@@ -231,6 +241,10 @@ function checkSessions(sessions, usersById) {
         !user || typeof session.groupId !== 'string' || user.groupId !== session.groupId ||
         !isValidTimestamp(session.createdAt) || !isValidTimestamp(session.expiresAt) || tokenHashes.has(session.tokenHash)) {
       throw new Error('存在格式错误或时间戳无效的会话记录');
+    }
+    if (hasOwn(session, 'mfaPending') && (session.mfaPending !== true || !Number.isInteger(session.attempts) ||
+        session.attempts < 0 || session.attempts > 5 || session.expiresAt - session.createdAt > 5 * 60 * 1000)) {
+      throw new Error('存在格式错误的动态码登录挑战');
     }
     tokenHashes.add(session.tokenHash);
   }
@@ -508,6 +522,7 @@ function completeRuntimeState(draft, previous) {
     if (old && (old.salt !== user.salt || old.keyHash !== user.keyHash) && isDeepStrictEqual(old.kdf, user.kdf)) {
       user.kdf = { ...CURRENT_KDF };
     }
+    if (user.totpPending && now - user.totpPending.createdAt > 10 * 60 * 1000) delete user.totpPending;
     if (old && old.inviteCode !== user.inviteCode) {
       user.inviteCreatedAt = now;
       user.inviteExpiresAt = now + INVITE_TTL_MS;
