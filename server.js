@@ -28,6 +28,7 @@ import { createTotpPending, createTotpRecord, consumeTotpCode, validTotpCodeForm
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const MAX_BODY_BYTES = 16 * 1024;
+const MAINTENANCE_MODE = true;
 const MAX_CARDS = 200;
 const CARD_RATE_WINDOW_MS = 60 * 1000;
 const USER_CARD_RATE_LIMIT = 5;
@@ -1130,6 +1131,16 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             'Access-Control-Max-Age': '600',
           });
           res.end();
+          return;
+        }
+        if (MAINTENANCE_MODE) {
+          if (pathname === '/api/health') {
+            sendJson(res, 503, { ok: false, maintenance: true });
+          } else {
+            sendJson(res, 503, {
+              error: { code: 'MAINTENANCE', message: '正在对网站安全做维护' },
+            }, { 'Retry-After': '3600' });
+          }
           return;
         }
         await store.refresh?.();

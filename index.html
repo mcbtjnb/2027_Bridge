@@ -2,30 +2,29 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#071321" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#071321" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#071321" />
     <meta name="color-scheme" content="dark" />
-    <meta name="description" content="底特律河畔的雪夜，在大使桥与城市灯光下写一张贺卡，把它投入河边邮局。" />
-    <link rel="preload" href="/assets/sky.webp" as="image" fetchpriority="high" />
+    <meta name="description" content="新年邮局正在对网站安全做维护，请稍后再来。" />
     <link rel="preload" href="/assets/fonts/montserrat-latin.woff2" as="font" type="font/woff2" crossorigin />
-    <title>新年邮局 · 你好，2027</title>
+    <link rel="stylesheet" href="/src/maintenance.css" />
+    <title>维护中 · 新年邮局</title>
   </head>
   <body>
-    <main id="app" aria-label="大使桥河边雪景三维场景">
-      <div id="loading" role="status">
-        <span class="loading-line"></span>
-        <p>DETROIT RIVER</p>
-        <span id="loading-label">正在落雪…</span>
-      </div>
-      <div id="scene-label" aria-hidden="true">
-        <span>AMBASSADOR BRIDGE</span>
-        <small>DETROIT RIVER · WINTER NIGHT</small>
-      </div>
-      <div id="hint"><span></span></div>
-       <div id="announcement" class="sr-only" aria-live="polite"></div>
-      <div id="error" hidden></div>
+    <main class="maintenance">
+      <section class="maintenance-panel" aria-labelledby="maintenance-title">
+        <div class="maintenance-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <path d="M16 3 27 7v8c0 7-4.7 11.5-11 14C9 26.5 5 22 5 15V7l11-4Z" />
+            <path d="m11 16 3.2 3.2L22 11.5" />
+          </svg>
+        </div>
+        <p class="maintenance-eyebrow">2027 · NEW YEAR POST</p>
+        <h1 id="maintenance-title">正在维护中</h1>
+        <p class="maintenance-description">正在对网站安全做维护</p>
+        <span class="maintenance-line" aria-hidden="true"></span>
+        <p class="maintenance-note">请稍后再来</p>
+      </section>
     </main>
-    <script type="module" src="/src/main.js"></script>
   </body>
 </html>
