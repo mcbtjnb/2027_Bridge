@@ -137,8 +137,8 @@ async function loadMigration() {
 
 async function main() {
   const command = process.argv[2];
-  if (!['seed-test', 'cleanup-test', 'migrate'].includes(command)) {
-    console.log('用法：node scripts/admin-fc.js seed-test | cleanup-test | migrate');
+  if (!['seed-test', 'cleanup-test', 'create-user', 'migrate'].includes(command)) {
+    console.log('用法：node scripts/admin-fc.js seed-test | cleanup-test | create-user | migrate');
     return;
   }
   const fc = await loadClient();
@@ -155,6 +155,11 @@ async function main() {
   if (command === 'seed-test') {
     const result = await invoke(fc, { action: command, name: '__bridge_tester__', password: TEST_PASSWORD });
     return { ...result, password: TEST_PASSWORD, adminFunctionRetained: true };
+  }
+  if (command === 'create-user') {
+    const result = await invoke(fc, { action: command });
+    await deleteAdmin(fc);
+    return { ...result, adminFunctionDeleted: true };
   }
   if (command === 'cleanup-test') {
     const result = await invoke(fc, { action: command });

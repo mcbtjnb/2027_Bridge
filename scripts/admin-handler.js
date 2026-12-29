@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   MySqlStore,
   hashPassword,
   normalizeName,
   isValidDisplayName,
   generateInviteCode,
+  formatInviteCode,
   INVITE_TTL_MS,
 } from './server/store.js';
 
@@ -69,6 +70,44 @@ async function cleanupTest(store) {
   });
 }
 
+async function createUser(store, input) {
+  const name = input.name || '管理员';
+  const groupName = input.group || '管理员的小组';
+  if (!isValidDisplayName(name) || !isValidDisplayName(groupName)) throw new Error('用户名或分组名无效');
+  const password = `Bp1!${randomBytes(21).toString('base64url')}`;
+  const credentials = await hashPassword(password);
+  const result = await store.mutate((draft) => {
+    const normalizedGroup = normalizeName(groupName);
+    if (draft.groups.some((group) => group.normalizedName === normalizedGroup)) throw new Error('分组已存在，请使用新的分组名');
+    if (draft.users.some((user) => user.normalizedName === normalizeName(name))) throw new Error('用户名已存在，请使用新的用户名');
+    const now = Date.now();
+    const group = { id: randomUUID(), name: groupName, normalizedName: normalizedGroup, createdAt: now };
+    const user = {
+      id: randomUUID(),
+      groupId: group.id,
+      name,
+      normalizedName: normalizeName(name),
+      salt: credentials.salt,
+      keyHash: credentials.keyHash,
+      kdf: credentials.kdf,
+      inviteCode: generateInviteCode(draft.users, draft.invitations),
+      inviteCreatedAt: now,
+      inviteExpiresAt: now + INVITE_TTL_MS,
+      createdAt: now,
+    };
+    draft.groups.push(group);
+    draft.users.push(user);
+    return {
+      name: user.name,
+      group: group.name,
+      password,
+      inviteCode: formatInviteCode(user.inviteCode),
+      inviteExpiresAt: new Date(user.inviteExpiresAt).toISOString(),
+    };
+  });
+  return result;
+}
+
 export async function handler(event) {
   let store;
   try {
@@ -78,6 +117,7 @@ export async function handler(event) {
     let result;
     if (input.action === 'seed-test') result = await seedTest(store, input);
     else if (input.action === 'cleanup-test') result = await cleanupTest(store);
+    else if (input.action === 'create-user') result = await createUser(store, input);
     else if (input.action === 'migrate') result = await store.importState(input.state);
     else throw new Error('未知管理操作');
     return { ok: true, result };
