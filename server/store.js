@@ -4,6 +4,7 @@ import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
+import { pruneSmsLog, isValidSmsLogEntry } from './sms.js';
 
 const BRIDGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scryptAsync = promisify(scrypt);
@@ -136,7 +137,7 @@ function isValidIsoDate(value) {
 }
 
 function emptyState() {
-  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [] };
+  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [], smsLog: [] };
 }
 
 function pruneDraftSessions(draft) {
@@ -209,6 +210,7 @@ function checkUsers(users, groupIds, version) {
   const usersById = new Map();
   const normalizedNames = new Set();
   const inviteCodes = new Set();
+  const phoneHashes = new Set();
   for (const user of users) {
     if (!isObject(user) || typeof user.id !== 'string' || !user.id ||
         typeof user.groupId !== 'string' || !groupIds.has(user.groupId) ||
@@ -265,6 +267,15 @@ function checkUsers(users, groupIds, version) {
     if (hasOwn(user, 'totpPending') && (!isObject(user.totpPending) || typeof user.totpPending.secret !== 'string' ||
         user.totpPending.secret.length < 64 || user.totpPending.secret.length > 2048 || !isValidTimestamp(user.totpPending.createdAt))) {
       throw new Error('用户 TOTP 设置记录无效');
+    }
+    if (hasOwn(user, 'phoneHash') || hasOwn(user, 'phoneEnc')) {
+      if (typeof user.phoneHash !== 'string' || !/^[0-9a-f]{64}$/.test(user.phoneHash) ||
+          typeof user.phoneEnc !== 'string' || user.phoneEnc.length < 32 || user.phoneEnc.length > 300 ||
+          typeof user.phoneMasked !== 'string' || !/^\d{3}\*{4}\d{4}$/.test(user.phoneMasked) ||
+          phoneHashes.has(user.phoneHash)) {
+        throw new Error('用户手机号绑定记录无效或重复');
+      }
+      phoneHashes.add(user.phoneHash);
     }
     userIds.add(user.id);
     usersById.set(user.id, user);
@@ -403,6 +414,7 @@ function checkIdempotency(records, groupIds, usersById, cardsByKey) {
 const AUDIT_EVENTS = new Set([
   'card_create', 'card_delete', 'group_create', 'group_rename', 'group_delete',
   'user_rename', 'user_delete', 'member_remove', 'password_reset', 'invite_rotate',
+  'password_reset_sms', 'phone_bind',
 ]);
 const AUDIT_KEYS = new Set([
   'id', 'event', 'at', 'actorUserId', 'actorName', 'groupId', 'groupName',
@@ -494,6 +506,9 @@ function validateV4(data) {
   }
   checkIdempotency(data.idempotency, groupIds, usersById, cardsByKey);
   if (data.auditLog) checkAuditLog(data.auditLog);
+  if (data.smsLog !== undefined && (!Array.isArray(data.smsLog) || data.smsLog.length > 6000 || !data.smsLog.every(isValidSmsLogEntry))) {
+    throw new Error('短信安全计数记录无效');
+  }
 }
 
 function checkMigrationNameConflicts(data) {
@@ -587,6 +602,8 @@ function migrateData(data) {
   validateV4(data);
   const loaded = structuredClone(data);
   if (!loaded.auditLog) loaded.auditLog = [];
+  if (!Array.isArray(loaded.smsLog)) loaded.smsLog = [];
+  pruneSmsLog(loaded);
   pruneDraftSessions(loaded);
   pruneIdempotency(loaded);
   sortCards(loaded.cards);
@@ -617,6 +634,7 @@ function processAlive(pid) {
 
 function completeRuntimeState(draft, previous) {
   if (!draft.auditLog) draft.auditLog = [];
+  pruneSmsLog(draft);
   const previousUsers = new Map(previous.users.map((user) => [user.id, user]));
   const now = Date.now();
   for (const user of draft.users) {

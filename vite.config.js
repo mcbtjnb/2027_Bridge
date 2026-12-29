@@ -11,7 +11,7 @@ export default defineConfig(({ mode }) => {
         tag: 'meta',
         attrs: {
           'http-equiv': 'Content-Security-Policy',
-          content: `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ${apiOrigin}; worker-src 'self' blob:`,
+          content: `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self' https://o.alicdn.com https://g.alicdn.com https://x.alicdn.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://o.alicdn.com https://g.alicdn.com https://static-captcha.aliyuncs.com; font-src 'self' https://o.alicdn.com https://g.alicdn.com; connect-src 'self' ${apiOrigin} https://*.captcha-open.aliyuncs.com https://*.captcha-open-b.aliyuncs.com https://cloudauth-device.aliyuncs.com https://cn-shanghai.device.saf.aliyuncs.com https://cloudauth-device-dualstack.cn-shanghai.aliyuncs.com; worker-src 'self' blob:`,
         },
         injectTo: 'head',
       }],

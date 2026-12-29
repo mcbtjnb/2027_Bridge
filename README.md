@@ -349,7 +349,7 @@ http://localhost:4173/?new-year-preview=1
 
 ## 后端 API
 
-除登录、注册和健康检查外，接口都需要：
+除登录、注册、短信发码/找回和健康检查外，接口都需要：
 
 ```http
 Authorization: Bearer <token>
@@ -357,7 +357,11 @@ Authorization: Bearer <token>
 
 | 方法与路径 | 功能 | 成功响应 |
 | --- | --- | --- |
-| `POST /api/register` | 使用 `{inviteCode, displayName, password, confirmPassword}` 注册（邀请码须在 30 天有效期内） | `201 {user, group}`，不返回 token |
+| `GET /api/auth-config` | 返回前端人机验证初始化所需的公开参数（`sceneId`、`prefix`）与短信开关 | `200 {smsEnabled, captcha:{enabled, sceneId, prefix}}` |
+| `POST /api/sms/send` | 使用 `{purpose:'register'|'reset'|'bind', captchaVerifyParam, ...}` 发码：服务端先验人机验证票据，再限频与校验邀请码/手机号状态（`reset` 还需传 `phoneSuffix` 手机号后四位比对），最后调阿里云短信认证发 6 位码 | `200 {sent:true, interval, validMinutes, maskedPhone?}`（`reset` 不返回任何手机号数字） |
+| `POST /api/password/reset` | 使用 `{displayName, smsCode, password, confirmPassword}` 凭绑定手机短信验证码自助重置密码（需通过 6 位码与强度规则校验） | `200 {ok:true}`，全部旧会话失效 |
+| `PUT /api/profile/phone` | 登录用户使用 `{phone, smsCode}` 绑定或更换自己的手机号 | 最新会话资料（含 `phoneMasked`） |
+| `POST /api/register` | 使用 `{inviteCode, displayName, password, confirmPassword, phone, smsCode}` 注册：除邀请码外还须通过手机号 6 位短信验证码核验，手机号全站唯一绑定并加密存储（邀请码须在 30 天有效期内） | `201 {user, group}`，不返回 token |
 | `POST /api/session` | 使用 `{displayName, password}` 登录；多分组时传 `{preAuthToken, groupId}` 选组，启用 TOTP 时同时传 `code` | 完整会话 `{token, user, group, groups, isAdmin, inviteCode, inviteExpiresAt, totpEnabled, cards}`，或 `{mfaRequired:true}` / `{groupSelectionRequired:true}` 与 `preAuthToken` |
 | `GET /api/session` | 恢复会话并获取当前邀请码 | `{user, group, inviteCode, inviteExpiresAt, cards}` |
 | `DELETE /api/session` | 注销当前 token | `204` |

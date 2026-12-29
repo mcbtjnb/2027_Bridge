@@ -1,5 +1,6 @@
 import './profile.css';
 import { PASSWORD_RULES, PASSWORD_SUGGESTION, passwordIsStrong, formatInviteInput } from './password.js';
+import { createSmsCooldown } from './smsVerify.js';
 
 function focus(node) {
   try { node?.focus({ preventScroll: true }); } catch { node?.focus(); }
@@ -17,6 +18,8 @@ export function createProfileCenter({
   onEnableTotp = async () => { throw new Error('动态验证暂不可用'); },
   onDisableTotp = async () => { throw new Error('动态验证暂不可用'); },
   onRotateInvite = async () => { throw new Error('邀请码轮换暂不可用'); },
+  onBindPhone = async () => { throw new Error('绑定手机号暂不可用'); },
+  onSendSmsWithCaptcha = null,
 } = {}) {
   const abort = new AbortController();
   const { signal } = abort;
@@ -38,6 +41,7 @@ export function createProfileCenter({
         <button type="button" role="tab" id="auth-tab-name" aria-controls="auth-panel-name" data-profile-tab="name">修改用户名</button>
         <button type="button" role="tab" id="auth-tab-password" aria-controls="auth-panel-password" data-profile-tab="password">修改密码</button>
         <button type="button" role="tab" id="auth-tab-totp" aria-controls="auth-panel-totp" data-profile-tab="totp">动态验证</button>
+        <button type="button" role="tab" id="auth-tab-phone" aria-controls="auth-panel-phone" data-profile-tab="phone">绑定手机</button>
       </div>
       <div class="auth-profile-panel" role="tabpanel" id="auth-panel-groups" aria-labelledby="auth-tab-groups" data-profile-panel="groups" hidden>
         <form class="auth-profile-form" data-group-switch-form novalidate>
@@ -114,6 +118,15 @@ export function createProfileCenter({
           <button class="auth-profile-action" type="button" data-totp-recovery-done>我已保存恢复码</button>
         </div>
       </div>
+      <form class="auth-profile-panel auth-profile-form" role="tabpanel" id="auth-panel-phone" aria-labelledby="auth-tab-phone" data-profile-panel="phone" data-phone-form novalidate hidden>
+        <p class="auth-profile-help" data-phone-current>尚未绑定手机号。</p>
+        <label>手机号<input name="phone" type="tel" required maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="11 位大陆手机号"></label>
+        <button type="button" class="auth-profile-action" data-phone-send>发送短信验证码</button>
+        <label>短信验证码<input name="smsCode" type="text" required maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字验证码"></label>
+        <button class="auth-profile-action" type="submit">绑定 / 更换手机号</button>
+        <p class="auth-profile-help">手机号加密保存，仅用于忘记密码时短信找回；一个手机号只能绑定一个账号。</p>
+        <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
+      </form>
       <div class="auth-session-menu-actions"><button type="button" data-session-cancel>返回</button><button type="button" data-session-logout>退出登录</button></div>
     </section>`;
   root.append(aside);
@@ -131,6 +144,10 @@ export function createProfileCenter({
   const nameConfirmation = aside.querySelector('[data-name-confirm]');
   const nameConfirmButton = aside.querySelector('[data-name-confirm-submit]');
   const passwordForm = aside.querySelector('[data-profile-panel="password"]');
+  const phoneForm = aside.querySelector('[data-phone-form]');
+  const phoneSendButton = phoneForm.querySelector('[data-phone-send]');
+  const phoneCooldown = createSmsCooldown(phoneSendButton, '发送短信验证码');
+  signal.addEventListener('abort', () => phoneCooldown.stop(), { once: true });
   const groupSwitchForm = aside.querySelector('[data-group-switch-form]');
   const groupJoinForm = aside.querySelector('[data-group-join-form]');
   let groupSignature = '';
@@ -208,6 +225,9 @@ export function createProfileCenter({
     if (document.activeElement !== nameForm.elements.displayName) nameForm.elements.displayName.value = current.user.name;
     renderGroups();
     renderTotp();
+    phoneForm.querySelector('[data-phone-current]').textContent = current.phoneMasked
+      ? `当前已绑定手机号：${current.phoneMasked}`
+      : '尚未绑定手机号，绑定后可在忘记密码时通过短信自助找回。';
   }
 
   function setConnection(state) {
@@ -303,7 +323,7 @@ export function createProfileCenter({
   aside.querySelector('.auth-profile-tabs').addEventListener('keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    const tabs = ['groups', 'invite', 'name', 'password', 'totp'];
+    const tabs = ['groups', 'invite', 'name', 'password', 'totp', 'phone'];
     const offset = event.key === 'ArrowRight' ? 1 : -1;
     setTab(tabs[(tabs.indexOf(activeTab) + offset + tabs.length) % tabs.length], true);
   }, { signal });
@@ -444,6 +464,45 @@ export function createProfileCenter({
   }, { signal });
   groupSwitchForm.addEventListener('change', () => setStatus(groupSwitchForm), { signal });
 
+  phoneSendButton.addEventListener('click', async () => {
+    if (!onSendSmsWithCaptcha) {
+      setStatus(phoneForm, '短信服务暂未开放。');
+      return;
+    }
+    const phone = phoneForm.elements.phone.value.trim();
+    if (!/^1[3-9]\d{9}$/.test(phone)) {
+      setStatus(phoneForm, '请输入正确的 11 位大陆手机号。');
+      focus(phoneForm.elements.phone);
+      return;
+    }
+    phoneSendButton.disabled = true;
+    try {
+      const result = await onSendSmsWithCaptcha({ purpose: 'bind', phone });
+      phoneCooldown.start(result?.interval || 60);
+      setStatus(phoneForm, `验证码已发送至 ${result?.maskedPhone || phone.slice(0, 3) + '****' + phone.slice(-4)}，5 分钟内有效。`, 'success');
+    } catch (error) {
+      phoneSendButton.disabled = false;
+      phoneCooldown.sync();
+      setStatus(phoneForm, error.message || '发送失败，请稍后重试。');
+    }
+  }, { signal });
+
+  phoneForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const phone = phoneForm.elements.phone.value.trim();
+    const smsCode = phoneForm.elements.smsCode.value.trim();
+    if (!/^1[3-9]\d{9}$/.test(phone) || !/^\d{6}$/.test(smsCode)) {
+      setStatus(phoneForm, '请填写正确的手机号和 6 位数字验证码。');
+      return;
+    }
+    runForm(phoneForm, async () => {
+      const next = await onBindPhone({ phone, smsCode });
+      phoneForm.reset();
+      setSession(next);
+      setStatus(phoneForm, '手机号已绑定，之后可在忘记密码时使用短信找回。', 'success');
+    }).then(() => phoneCooldown.sync());
+  }, { signal });
+
   totpStartForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const currentPassword = totpStartForm.elements.currentPassword.value;
@@ -580,7 +639,8 @@ export function createProfileCenter({
     closeMenu();
     aside.hidden = true;
     aside.querySelectorAll('[data-session-group], [data-session-name], [data-session-menu-name], [data-session-menu-group]').forEach((node) => { node.textContent = ''; });
-    [nameForm, passwordForm, inviteForm, groupSwitchForm, groupJoinForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
+    phoneCooldown.stop();
+    [nameForm, passwordForm, phoneForm, inviteForm, groupSwitchForm, groupJoinForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
       form.reset();
       form.setAttribute('aria-busy', 'false');
       form.querySelectorAll('input, button').forEach((control) => { control.disabled = false; });

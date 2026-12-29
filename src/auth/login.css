@@ -342,11 +342,48 @@
   letter-spacing: .12em;
 }
 .auth-mode-title::after { content: ""; width: 72px; height: 1px; background: rgb(69 100 131 / 35%); }
-.auth-gate[data-mode="register"] .auth-access { top: 32%; }
-.auth-register-form .auth-field { height: 46px; margin-bottom: 12px; }
-.auth-register-form .auth-control { height: 46px; }
-.auth-register-form .auth-description-wrap { min-height: 44px; margin-top: 14px; }
-.auth-register-form .auth-actions { margin-top: 16px; }
+.auth-gate[data-mode="register"] .auth-access { top: clamp(205px, 33%, 290px); }
+.auth-register-form .auth-field { height: 44px; margin-bottom: 10px; }
+.auth-register-form .auth-control { height: 44px; }
+.auth-register-form .auth-description-wrap { min-height: 44px; margin-top: 12px; }
+.auth-register-form .auth-actions { margin-top: 14px; }
+
+.auth-sms-control { display: flex; align-items: center; gap: 10px; }
+.auth-sms-control input { flex: 1; min-width: 0; }
+.auth-sms-button {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border: 1px solid rgb(69 100 131 / 30%);
+  border-radius: 3px;
+  color: var(--auth-ink);
+  background: rgb(69 100 131 / 10%);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 180ms ease, opacity 180ms ease;
+}
+.auth-sms-button:hover:not(:disabled) { background: rgb(69 100 131 / 20%); }
+.auth-sms-button:disabled { cursor: default; opacity: .55; }
+.auth-recovery-priority { margin: 0 0 6px; color: #426575; font-size: 12px; letter-spacing: .06em; }
+.auth-sms-recovery { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgb(69 100 131 / 20%); }
+.auth-suffix-prompt { margin: 4px 0 10px; color: var(--auth-ink); font-size: 13px; letter-spacing: .04em; }
+.auth-sms-recovery .auth-field { height: 44px; margin-bottom: 10px; }
+.auth-sms-recovery .auth-control { height: 44px; }
+@media (min-width: 721px) and (max-height: 820px) {
+  .auth-gate[data-mode="register"] .auth-access { top: 28%; }
+  .auth-gate[data-mode="register"] .auth-mode-title { margin-bottom: 10px; }
+  .auth-register-form .auth-field { height: 38px; margin-bottom: 7px; }
+  .auth-register-form .auth-control { height: 38px; }
+  .auth-register-form .auth-password-rules { margin-top: 8px; }
+  .auth-register-form .auth-description-wrap { min-height: 36px; margin-top: 8px; }
+  .auth-register-form .auth-actions { margin-top: 8px; }
+  .auth-register-form .auth-mode-switch { margin-top: 6px; }
+}
+@media (max-width: 720px) {
+  .auth-sms-button { padding: 7px 9px; font-size: 11px; }
+  .auth-sms-recovery .auth-field { height: 50px; margin-bottom: 12px; }
+  .auth-sms-recovery .auth-control { height: 50px; }
+}
 
 .auth-mode-switch {
   position: relative;

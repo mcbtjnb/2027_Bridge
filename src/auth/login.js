@@ -1,6 +1,7 @@
 import './login.css';
 import { createProfileCenter } from './profile.js';
 import { PASSWORD_RULES, PASSWORD_SUGGESTION, passwordIsStrong, formatInviteInput } from './password.js';
+import { createSmsFlow, createSmsCooldown } from './smsVerify.js';
 import { assetUrl } from '../config.js';
 
 const EYE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>';
@@ -9,6 +10,8 @@ const DESCRIPTIONS = {
   displayName: '用于登录',
   password: '使用已登记的密码',
   inviteCode: '邀请码只能使用一次，注册后加入邀请人所在分组',
+  phone: '手机号加密保存，用于找回密码，一个手机号限绑一个账号',
+  smsCode: '6 位数字验证码，5 分钟内有效，重发后旧码失效',
   newPassword: '8–64 位，同时包含大写字母、小写字母和数字',
   confirmPassword: '再次输入设置的密码',
   totpCode: '输入 Authenticator 中的 6 位动态码，或一次性恢复码',
@@ -40,6 +43,10 @@ export function createAuthUI({
   root,
   onLogin,
   onRegister,
+  onGetAuthConfig,
+  onSendSms,
+  onResetPassword,
+  onBindPhone,
   onLogout,
   onRefreshSession,
   onUpdateProfile,
@@ -104,6 +111,19 @@ export function createAuthUI({
               <span class="auth-field-label">用户名</span>
               <span class="auth-control"><input name="displayName" type="text" required maxlength="20" autocomplete="username" placeholder="设置用户名" aria-describedby="auth-displayName-description"></span>
             </label>
+            <label class="auth-field">
+              <span class="auth-row-frame" aria-hidden="true"></span>
+              <span class="auth-field-label">手机号</span>
+              <span class="auth-control"><input name="phone" type="tel" required maxlength="11" inputmode="numeric" autocomplete="tel" placeholder="11 位大陆手机号"></span>
+            </label>
+            <div class="auth-field auth-field-sms">
+              <span class="auth-row-frame" aria-hidden="true"></span>
+              <span class="auth-field-label">短信验证码</span>
+              <span class="auth-control auth-sms-control">
+                <input name="smsCode" type="text" required maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字">
+                <button class="auth-sms-button" type="button" data-reg-sms-send>获取验证码</button>
+              </span>
+            </div>
             ${passwordField('newPassword', '设置密码', 'new-password', true)}
             ${passwordField('confirmPassword', '确认密码', 'new-password')}
             <div class="auth-password-rules" aria-label="密码要求">${PASSWORD_RULES.map((rule) => `<span data-password-rule="${rule.id}">${rule.label}</span>`).join('')}<span class="auth-password-suggestion">${PASSWORD_SUGGESTION}</span></div>
@@ -111,10 +131,37 @@ export function createAuthUI({
             <div class="auth-actions"><button class="auth-submit" type="submit" disabled><span class="auth-submit-copy"><strong data-submit-label>注册</strong></span><span class="auth-loading-ring" aria-hidden="true"></span></button></div>
             <button class="auth-mode-switch" type="button" data-show-login>已有用户名？返回登录</button>
           </form>
-          <form class="auth-form auth-recovery-form" hidden>
+          <form class="auth-form auth-recovery-form" novalidate hidden>
             <h2 class="auth-mode-title">找回登录信息</h2>
+            <p class="auth-recovery-priority">优先推荐 · 联系管理员找回（免费）</p>
             <p class="auth-recovery-contact" data-description>请和网站管理员联系，QQ号：3550558896</p>
             <img class="auth-recovery-image" src="${assetUrl('qq-contact.jpg')}" width="720" height="1306" loading="lazy" alt="网站管理员 QQ 3550558896 的二维码">
+            <button class="auth-mode-switch" type="button" data-toggle-sms-recovery>不用 QQ？试试手机号短信自助找回（消耗短信）</button>
+            <div class="auth-sms-recovery" data-sms-recovery-panel hidden>
+              <p class="auth-suffix-prompt">请填写手机号后四位：</p>
+              <label class="auth-field">
+                <span class="auth-row-frame" aria-hidden="true"></span>
+                <span class="auth-field-label">手机后四位</span>
+                <span class="auth-control"><input name="phoneSuffix" type="tel" required maxlength="4" inputmode="numeric" autocomplete="off" placeholder="4 位数字"></span>
+              </label>
+              <label class="auth-field">
+                <span class="auth-row-frame" aria-hidden="true"></span>
+                <span class="auth-field-label">用户名</span>
+                <span class="auth-control"><input name="displayName" type="text" required maxlength="20" autocomplete="username" placeholder="需要找回的用户名"></span>
+              </label>
+              <div class="auth-field auth-field-sms">
+                <span class="auth-row-frame" aria-hidden="true"></span>
+                <span class="auth-field-label">短信验证码</span>
+                <span class="auth-control auth-sms-control">
+                  <input name="smsCode" type="text" required maxlength="6" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位数字">
+                  <button class="auth-sms-button" type="button" data-reset-sms-send>获取验证码</button>
+                </span>
+              </div>
+              ${passwordField('newPassword', '新密码', 'new-password', true)}
+              ${passwordField('confirmPassword', '确认新密码', 'new-password')}
+              <div class="auth-password-rules" aria-label="密码要求">${PASSWORD_RULES.map((rule) => `<span data-recovery-rule="${rule.id}">${rule.label}</span>`).join('')}<span class="auth-password-suggestion">${PASSWORD_SUGGESTION}</span></div>
+              <div class="auth-actions"><button class="auth-submit" type="submit" data-reset-submit><span class="auth-submit-copy"><strong data-reset-submit-label>验证并重置密码</strong></span></button></div>
+            </div>
             <button class="auth-mode-switch" type="button" data-show-login>返回登录</button>
             <p class="auth-message" role="alert" aria-live="polite" hidden></p>
           </form>
@@ -124,7 +171,15 @@ export function createAuthUI({
     </section>`;
   root.append(gate);
 
-  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSwitchGroup, onJoinGroup, onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite });
+  const smsFlow = createSmsFlow({
+    getConfig: onGetAuthConfig || (async () => ({ smsEnabled: false })),
+    sendSms: onSendSms || (async () => { throw new Error('短信服务暂未开放'); }),
+  });
+  const profile = createProfileCenter({
+    root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSwitchGroup, onJoinGroup,
+    onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite, onBindPhone,
+    onSendSmsWithCaptcha: (details) => smsFlow.send(details),
+  });
   const forms = {
     login: gate.querySelector('.auth-login-form'),
     register: gate.querySelector('.auth-register-form'),
@@ -132,8 +187,16 @@ export function createAuthUI({
   };
   const fields = {
     login: Object.fromEntries(['displayName', 'password'].map((name) => [name, forms.login.elements[name]])),
-    register: Object.fromEntries(['inviteCode', 'displayName', 'newPassword', 'confirmPassword'].map((name) => [name, forms.register.elements[name]])),
+    register: Object.fromEntries(['inviteCode', 'displayName', 'phone', 'smsCode', 'newPassword', 'confirmPassword'].map((name) => [name, forms.register.elements[name]])),
   };
+  const regSendButton = forms.register.querySelector('[data-reg-sms-send]');
+  const regCooldown = createSmsCooldown(regSendButton, '获取验证码');
+  const resetSendButton = forms.recovery.querySelector('[data-reset-sms-send]');
+  const resetCooldown = createSmsCooldown(resetSendButton, '获取验证码');
+  const smsRecoveryToggle = forms.recovery.querySelector('[data-toggle-sms-recovery]');
+  const smsRecoveryPanel = forms.recovery.querySelector('[data-sms-recovery-panel]');
+  signal.addEventListener('abort', () => { regCooldown.stop(); resetCooldown.stop(); }, { once: true });
+  smsFlow.preload();
   fields.login.totpCode = forms.login.elements.totpCode;
   fields.login.loginGroupId = forms.login.elements.loginGroupId;
   const loginGroupField = forms.login.querySelector('[data-login-group-field]');
@@ -244,8 +307,16 @@ export function createAuthUI({
     });
   }
 
+  function collapseSmsRecovery() {
+    smsRecoveryPanel.hidden = true;
+    smsRecoveryToggle.textContent = '不用 QQ？试试手机号短信自助找回（消耗短信）';
+    forms.recovery.reset();
+  }
+
   function setMode(next, message = '', messageType = 'error') {
     if (next !== 'login') resetMfaStep();
+    if (next === 'register') smsFlow.preload();
+    if (next !== 'recovery') collapseSmsRecovery();
     mode = next;
     gate.dataset.mode = mode;
     Object.entries(forms).forEach(([name, form]) => { form.hidden = name !== mode; });
@@ -271,6 +342,8 @@ export function createAuthUI({
     forms.login.reset();
     if (profileData?.displayName) fields.login.displayName.value = profileData.displayName;
     forms.register.reset();
+    regCooldown.stop();
+    resetCooldown.stop();
     resetReveal(forms.login);
     resetReveal(forms.register);
     setMode('login', message, messageType);
@@ -307,6 +380,113 @@ export function createAuthUI({
   gate.querySelectorAll('[data-show-login]').forEach((button) => button.addEventListener('click', () => {
     if (!pending) setMode('login');
   }, { signal }));
+
+  smsRecoveryToggle.addEventListener('click', () => {
+    if (pending) return;
+    smsRecoveryPanel.hidden = !smsRecoveryPanel.hidden;
+    smsRecoveryToggle.textContent = smsRecoveryPanel.hidden
+      ? '不用 QQ？试试手机号短信自助找回（消耗短信）'
+      : '收起手机号自助找回（优先建议联系管理员）';
+    if (!smsRecoveryPanel.hidden) focus(smsRecoveryPanel.querySelector('input'));
+  }, { signal });
+
+  regSendButton.addEventListener('click', async () => {
+    if (pending) return;
+    const phone = fields.register.phone.value.trim();
+    const inviteCode = fields.register.inviteCode.value.trim();
+    if (!inviteCode) {
+      setMessage('请先填写有效邀请码，再获取短信验证码。');
+      focus(fields.register.inviteCode);
+      return;
+    }
+    if (!/^1[3-9]\d{9}$/.test(phone)) {
+      setMessage('请输入正确的 11 位大陆手机号。');
+      focus(fields.register.phone);
+      return;
+    }
+    regSendButton.disabled = true;
+    setMessage();
+    try {
+      const result = await smsFlow.send({ purpose: 'register', phone, inviteCode });
+      regCooldown.start(result?.interval || 60);
+      setMessage(`验证码已发送至 ${result?.maskedPhone || phone}，5 分钟内有效，请注意查收。`, 'success');
+    } catch (error) {
+      regCooldown.stop();
+      regSendButton.disabled = false;
+      setMessage(error.message || '短信发送失败，请稍后重试。');
+    }
+  }, { signal });
+
+  resetSendButton.addEventListener('click', async () => {
+    if (pending) return;
+    const displayName = forms.recovery.elements.displayName.value.trim();
+    const phoneSuffix = forms.recovery.elements.phoneSuffix.value.trim();
+    if (!displayName) {
+      setMessage('请先输入需要找回密码的用户名。');
+      focus(forms.recovery.elements.displayName);
+      return;
+    }
+    if (!/^\d{4}$/.test(phoneSuffix)) {
+      setMessage('请先填写手机号后四位（4 位数字），再继续人机验证。');
+      focus(forms.recovery.elements.phoneSuffix);
+      return;
+    }
+    resetSendButton.disabled = true;
+    setMessage();
+    try {
+      const result = await smsFlow.send({ purpose: 'reset', displayName, phoneSuffix });
+      resetCooldown.start(result?.interval || 60);
+      setMessage('验证码已发送至该账号绑定的手机号，5 分钟内有效，请注意查收。', 'success');
+    } catch (error) {
+      resetCooldown.stop();
+      resetSendButton.disabled = false;
+      setMessage(error.message || '短信发送失败，请稍后重试。');
+    }
+  }, { signal });
+
+  forms.recovery.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (pending || smsRecoveryPanel.hidden) return;
+    const displayName = forms.recovery.elements.displayName.value.trim();
+    const smsCode = forms.recovery.elements.smsCode.value.trim();
+    const password = forms.recovery.elements.newPassword.value;
+    const confirmPassword = forms.recovery.elements.confirmPassword.value;
+    if (!displayName || !/^\d{6}$/.test(smsCode)) {
+      setMessage('请填写用户名和 6 位数字短信验证码。');
+      focus(!displayName ? forms.recovery.elements.displayName : forms.recovery.elements.smsCode);
+      return;
+    }
+    if (!passwordIsStrong(password)) {
+      setMessage('新密码须为 8–64 位，并包含大写字母、小写字母和数字。');
+      focus(forms.recovery.elements.newPassword);
+      return;
+    }
+    if (password !== confirmPassword) {
+      setMessage('两次输入的新密码不一致。');
+      focus(forms.recovery.elements.confirmPassword);
+      return;
+    }
+    if (!onResetPassword) {
+      setMessage('短信找回服务暂未开放，请联系管理员。');
+      return;
+    }
+    const controls = [...forms.recovery.querySelectorAll('input, button')];
+    controls.forEach((node) => { node.disabled = true; });
+    forms.recovery.setAttribute('aria-busy', 'true');
+    forms.recovery.querySelector('[data-reset-submit-label]').textContent = '正在重置';
+    setMessage();
+    try {
+      await onResetPassword({ displayName, smsCode, password, confirmPassword });
+      resetCooldown.stop();
+      showLogin({ displayName }, '密码已重置，请使用新密码登录。若开启过动态口令，登录仍需验证动态码。', 'success');
+    } catch (error) {
+      controls.forEach((node) => { node.disabled = false; });
+      forms.recovery.setAttribute('aria-busy', 'false');
+      forms.recovery.querySelector('[data-reset-submit-label]').textContent = '验证并重置密码';
+      resetCooldown.sync();
+      setMessage(error.message || '重置失败，请稍后重试。');
+    }
+  }, { signal });
 
   forms.login.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -363,9 +543,11 @@ export function createAuthUI({
     const displayName = fields.register.displayName.value.trim();
     const password = fields.register.newPassword.value;
     const confirmPassword = fields.register.confirmPassword.value;
-    const invalid = !inviteCode ? fields.register.inviteCode : !displayName ? fields.register.displayName : null;
+    const phone = fields.register.phone.value.trim();
+    const smsCode = fields.register.smsCode.value.trim();
+    const invalid = !inviteCode ? fields.register.inviteCode : !displayName ? fields.register.displayName : !phone ? fields.register.phone : !smsCode ? fields.register.smsCode : null;
     if (invalid) {
-      setMessage('邀请码、用户名和密码均须填写。');
+      setMessage('邀请码、用户名、手机号和短信验证码均须填写。');
       focus(invalid);
       return;
     }
@@ -379,18 +561,28 @@ export function createAuthUI({
       focus(fields.register.confirmPassword);
       return;
     }
+    if (!/^1[3-9]\d{9}$/.test(phone)) {
+      setMessage('请输入正确的 11 位大陆手机号。');
+      focus(fields.register.phone);
+      return;
+    }
+    if (!/^\d{6}$/.test(smsCode)) {
+      setMessage('请输入 6 位数字短信验证码。');
+      focus(fields.register.smsCode);
+      return;
+    }
     const sequence = ++submitSequence;
     setMessage();
     setPending(true, '正在注册');
     try {
-      await onRegister({ inviteCode, displayName, password, confirmPassword });
+      await onRegister({ inviteCode, displayName, password, confirmPassword, phone, smsCode });
       if (sequence !== submitSequence) return;
       showLogin({ displayName }, '注册成功，请使用用户名和密码登录。', 'success');
     } catch (error) {
       if (sequence !== submitSequence) return;
       setPending(false);
       setMessage(error.message || '注册失败，请稍后重试。');
-      const targets = { INVALID_INVITE: 'inviteCode', NAME_TAKEN: 'displayName', WEAK_PASSWORD: 'newPassword', PASSWORD_MISMATCH: 'confirmPassword' };
+      const targets = { INVALID_INVITE: 'inviteCode', NAME_TAKEN: 'displayName', PHONE_ALREADY_BOUND: 'phone', SMS_CODE_INVALID: 'smsCode', WEAK_PASSWORD: 'newPassword', PASSWORD_MISMATCH: 'confirmPassword' };
       focus(fields.register[targets[error.code]] || activeSubmit());
     }
   }, { signal });
@@ -404,6 +596,11 @@ export function createAuthUI({
     setMessage();
     if (event.target === fields.register.inviteCode) event.target.value = formatInviteInput(event.target.value);
     if (event.target === fields.register.newPassword) updatePasswordRules();
+    if (event.target === forms.recovery.elements.newPassword) {
+      for (const rule of PASSWORD_RULES) {
+        forms.recovery.querySelector(`[data-recovery-rule="${rule.id}"]`).dataset.met = String(rule.test(event.target.value));
+      }
+    }
   }, { signal });
   gate.addEventListener('click', (event) => {
     const button = event.target.closest('.auth-reveal');
@@ -444,6 +641,7 @@ export function createAuthUI({
       clearTimeout(hideTimer);
       descriptionAnimation?.cancel();
       abort.abort();
+      smsFlow.destroy();
       profile.destroy();
       gate.remove();
     },

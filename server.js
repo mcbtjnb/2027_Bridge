@@ -24,11 +24,17 @@ import {
   generateInviteCode,
 } from './server/store.js';
 import { createTotpPending, createTotpRecord, consumeTotpCode, validTotpCodeFormat } from './server/totp.js';
+import {
+  smsFeatureStatus, makeHttpHelpers, isValidPhone, normalizePhone, maskPhone,
+  hashPhone, hashIp, encryptPhone, decryptPhone, samePhoneHash,
+  checkSmsSendRate, smsCheckLocked, isValidSmsCode, isValidPhoneSuffix, checkPhoneSuffix,
+  SMS_RESEND_INTERVAL_SECONDS, SMS_VALID_MINUTES,
+} from './server/sms.js';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const MAX_BODY_BYTES = 16 * 1024;
-const MAINTENANCE_MODE = true;
+const MAINTENANCE_MODE = process.env.MAINTENANCE_MODE !== 'false';
 const MAX_CARDS = 200;
 const CARD_RATE_WINDOW_MS = 60 * 1000;
 const USER_CARD_RATE_LIMIT = 5;
@@ -75,8 +81,15 @@ const MIME_TYPES = new Map([
   ['.txt', 'text/plain; charset=utf-8'],
 ]);
 
+const CAPTCHA_CSP = {
+  script: "script-src 'self' https://o.alicdn.com https://g.alicdn.com https://x.alicdn.com",
+  img: "img-src 'self' data: blob: https://o.alicdn.com https://g.alicdn.com https://static-captcha.aliyuncs.com",
+  font: "font-src 'self' https://o.alicdn.com https://g.alicdn.com",
+  connect: "connect-src 'self' https://*.captcha-open.aliyuncs.com https://*.captcha-open-b.aliyuncs.com https://cloudauth-device.aliyuncs.com https://cn-shanghai.device.saf.aliyuncs.com https://cloudauth-device-dualstack.cn-shanghai.aliyuncs.com",
+};
+
 const SECURITY_HEADERS = {
-  'Content-Security-Policy': "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; worker-src 'self' blob:",
+  'Content-Security-Policy': `default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; ${CAPTCHA_CSP.script}; style-src 'self' 'unsafe-inline'; ${CAPTCHA_CSP.img}; ${CAPTCHA_CSP.font}; ${CAPTCHA_CSP.connect}; worker-src 'self' blob:`,
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
@@ -269,7 +282,9 @@ function validateRegistrationInput(value) {
   validateNewPassword(value);
   const inviteCode = normalizeInviteCode(value.inviteCode);
   if (!isValidInviteCode(inviteCode)) throw badInput('邀请码格式不正确');
-  return { displayName, password: value.password, inviteCode };
+  if (!isValidPhone(value.phone)) throw badInput('请输入正确的 11 位大陆手机号');
+  if (!isValidSmsCode(value.smsCode)) throw badInput('请输入 6 位数字短信验证码');
+  return { displayName, password: value.password, inviteCode, phone: normalizePhone(value.phone), smsCode: value.smsCode.trim() };
 }
 
 function validatePaper(value) {
@@ -679,6 +694,7 @@ function sessionPayload(state, userId, groupId) {
     inviteCode: invite ? formatInviteCode(invite.code) : '',
     inviteExpiresAt: invite?.expiresAt ?? null,
     totpEnabled: Boolean(user.totp),
+    phoneMasked: user.phoneMasked || null,
     isAdmin: user.role === 'admin',
     groups: availableGroups(state, user),
     cards: groupCards(state, groupId),
@@ -896,6 +912,24 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
   const store = createConfiguredStore({ dataDir });
   await store.init();
 
+  const smsAuth = makeHttpHelpers(HttpError);
+  const recordSmsAttempt = async (context, req, phoneHash) => {
+    await mutate(context, (draft) => {
+      if (!Array.isArray(draft.smsLog)) draft.smsLog = [];
+      draft.smsLog.push({ id: randomUUID(), t: Date.now(), type: 'attempt', phoneHash, ipHash: hashIp(clientIp(req)) });
+      return null;
+    }).catch(() => {});
+  };
+  const verifySmsForAction = async (context, req, phone, phoneHash, code) => {
+    if (smsCheckLocked(store.state, phoneHash)) {
+      throw new HttpError(429, 'SMS_CHECK_LOCKED', '验证码错误次数过多，请 15 分钟后再试或联系管理员');
+    }
+    if (!await smsAuth.checkSmsCode(phone, code)) {
+      await recordSmsAttempt(context, req, phoneHash);
+      throw new HttpError(403, 'SMS_CODE_INVALID', '短信验证码错误或已过期');
+    }
+    assertConnected(context);
+  };
   const authLimiter = new RateLimiter();
   const writeLimiter = new RateLimiter();
   const apiFailureLimiter = new RateLimiter();
@@ -1158,6 +1192,132 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             return;
           }
 
+          case '/api/auth-config': {
+            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+            consumeIp(req, 'auth_config', 30);
+            sendJson(res, 200, smsFeatureStatus());
+            return;
+          }
+
+          case '/api/sms/send': {
+            req.auditEvent = 'sms_send';
+            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
+            consumeIp(req, 'sms_send', 10);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            const purpose = input.purpose;
+            if (!['register', 'reset', 'bind'].includes(purpose)) throw badInput('短信用途不支持');
+            if (purpose !== 'reset' && !isValidPhone(input.phone)) throw badInput('请输入正确的 11 位大陆手机号');
+            if (purpose === 'reset' && !isValidPhoneSuffix(input.phoneSuffix)) throw badInput('请填写手机号后四位（4 位数字）');
+            const inviteCode = purpose === 'register' ? normalizeInviteCode(input.inviteCode) : '';
+            if (purpose === 'register' && (!isValidInviteCode(inviteCode) || !activeInviteUser(store.state, inviteCode))) {
+              throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用，请确认后再发送短信');
+            }
+            await smsAuth.verifyCaptchaTicket(input.captchaVerifyParam);
+            assertConnected(context);
+            const reserved = await mutate(context, (draft) => {
+              let phone;
+              if (purpose === 'reset') {
+                if (typeof input.displayName !== 'string' || !input.displayName.trim() || input.displayName.trim().length > 20) {
+                  throw badInput('请输入用户名');
+                }
+                const target = draft.users.find((item) => item.normalizedName === normalizeName(input.displayName));
+                if (!target || !target.phoneHash || !target.phoneEnc) {
+                  throw new HttpError(404, 'SMS_RESET_UNAVAILABLE', '该账号不存在或未绑定手机号，请优先联系管理员 QQ 3550558896 找回');
+                }
+                if (smsCheckLocked(draft, target.phoneHash)) {
+                  throw new HttpError(429, 'SMS_CHECK_LOCKED', '操作尝试次数过多，请 15 分钟后再试或联系管理员');
+                }
+                phone = decryptPhone(target.phoneEnc);
+                if (!checkPhoneSuffix(phone, input.phoneSuffix)) {
+                  if (!Array.isArray(draft.smsLog)) draft.smsLog = [];
+                  draft.smsLog.push({ id: randomUUID(), t: Date.now(), type: 'attempt', phoneHash: target.phoneHash, ipHash: hashIp(clientIp(req)) });
+                  return { suffixFailed: true };
+                }
+              } else {
+                phone = normalizePhone(input.phone);
+              }
+              if (purpose === 'register' && !activeInviteUser(draft, inviteCode)) {
+                throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
+              }
+              const phoneHash = hashPhone(phone);
+              if (purpose !== 'reset' && draft.users.some((item) => item.phoneHash && samePhoneHash(item.phoneHash, phoneHash))) {
+                throw new HttpError(409, 'PHONE_ALREADY_BOUND', '该手机号已绑定其他账号');
+              }
+              const ipHash = hashIp(clientIp(req));
+              const rateError = checkSmsSendRate(draft, { phoneHash, ipHash });
+              if (rateError) throw new HttpError(rateError.status, rateError.code, rateError.message);
+              const id = randomUUID();
+              if (!Array.isArray(draft.smsLog)) draft.smsLog = [];
+              draft.smsLog.push({ id, t: Date.now(), type: 'send', phoneHash, ipHash });
+              return { id, phone, maskedPhone: maskPhone(phone) };
+            });
+            if (reserved?.suffixFailed) throw new HttpError(403, 'PHONE_SUFFIX_MISMATCH', '手机号后四位不正确，请核对后重新验证');
+            try {
+              await smsAuth.sendSmsCode(reserved.phone, purpose);
+            } catch (error) {
+              await mutate(context, (draft) => {
+                draft.smsLog = (draft.smsLog || []).filter((item) => item.id !== reserved.id);
+                return null;
+              }).catch(() => {});
+              throw error;
+            }
+            sendJson(res, 200, {
+              sent: true,
+              interval: SMS_RESEND_INTERVAL_SECONDS,
+              validMinutes: SMS_VALID_MINUTES,
+              ...(purpose === 'reset' ? {} : { maskedPhone: reserved.maskedPhone }),
+            });
+            return;
+          }
+
+          case '/api/password/reset': {
+            req.auditEvent = 'password_reset_sms';
+            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
+            consumeIp(req, 'sms_reset', 10);
+            const input = await readJson(req, context);
+            const displayName = validateDisplayName(input);
+            validateNewPassword(input);
+            if (!isValidSmsCode(input.smsCode)) throw badInput('请输入 6 位数字短信验证码');
+            const normalizedName = normalizeName(displayName);
+            const scopedKey = nameKey(req, displayName, 'sms_reset');
+            authLimiter.consume(scopedKey, 10, 60_000);
+            req.authRateKeys = [ipKey(req, 'sms_reset'), scopedKey];
+            const target = store.state.users.find((item) => item.normalizedName === normalizedName);
+            if (!target || !target.phoneHash || !target.phoneEnc) {
+              throw new HttpError(403, 'SMS_CODE_INVALID', '该账号未绑定手机号，无法自助重置，请联系管理员 QQ 3550558896');
+            }
+            await verifySmsForAction(context, req, decryptPhone(target.phoneEnc), target.phoneHash, input.smsCode.trim());
+            const credentials = await scrypt(context, () => hashPassword(input.password));
+            assertConnected(context);
+            await mutate(context, (draft) => {
+              const draftUser = draft.users.find((item) => item.id === target.id);
+              if (!draftUser || !draftUser.phoneHash || !samePhoneHash(draftUser.phoneHash, target.phoneHash)) {
+                throw new HttpError(409, 'PHONE_CHANGED', '账号绑定手机号已变化，请重新获取验证码');
+              }
+              draftUser.salt = credentials.salt;
+              draftUser.keyHash = credentials.keyHash;
+              if (credentials.kdf) draftUser.kdf = credentials.kdf;
+              delete draftUser.totpPending;
+              rotateInvite(draftUser, draft.users, draft.invitations, Date.now(), draftUser.groupId);
+              draft.sessions = draft.sessions.filter((session) => session.userId !== draftUser.id);
+              draft.smsLog = (draft.smsLog || []).filter((item) => !(item.type === 'attempt' && item.phoneHash === target.phoneHash));
+              appendAudit(draft, 'password_reset_sms', draftUser, {
+                group: activeGroup(draft, draftUser.groupId),
+                target: draftUser,
+                ip: clientIp(req),
+              });
+              return null;
+            });
+            for (const client of [...sseClients]) {
+              if (client.userId === target.id) closeSse(client);
+            }
+            clearAuthFailures(req);
+            securityLog('password_reset_sms', 'success', req, target.id);
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+
           case '/api/register': {
             req.auditEvent = 'register';
             if (req.method !== 'POST') throw methodNotAllowed(['POST']);
@@ -1167,6 +1327,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             const scopedKey = nameKey(req, input.displayName, 'register');
             authLimiter.consume(scopedKey, 5, 60_000);
             req.authRateKeys = [ipKey(req, 'register'), scopedKey];
+            const phoneHash = hashPhone(input.phone);
             if (store.state.users.length >= MAX_USERS || !activeInviteUser(store.state, input.inviteCode) ||
                 store.state.users.some((user) => user.normalizedName === normalizedName)) {
               const invalidInvite = !activeInviteUser(store.state, input.inviteCode);
@@ -1176,6 +1337,10 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   ? new HttpError(503, 'USER_QUOTA_EXCEEDED', '用户数量已达到上限')
                   : new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
             }
+            if (store.state.users.some((user) => user.phoneHash && samePhoneHash(user.phoneHash, phoneHash))) {
+              throw new HttpError(409, 'PHONE_ALREADY_BOUND', '该手机号已绑定其他账号');
+            }
+            await verifySmsForAction(context, req, input.phone, phoneHash, input.smsCode);
             const credentials = await scrypt(context, () => hashPassword(input.password));
             assertConnected(context);
             const result = await mutate(context, (draft) => {
@@ -1185,6 +1350,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const inviter = invite.user;
               if (draft.users.some((user) => user.normalizedName === normalizedName)) {
                 throw new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
+              }
+              if (draft.users.some((user) => user.phoneHash && samePhoneHash(user.phoneHash, phoneHash))) {
+                throw new HttpError(409, 'PHONE_ALREADY_BOUND', '该手机号已绑定其他账号');
               }
               const group = activeGroup(draft, invite.groupId);
               if (!group) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效或已被使用');
@@ -1198,6 +1366,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 salt: credentials.salt,
                 keyHash: credentials.keyHash,
                 ...(credentials.kdf ? { kdf: credentials.kdf } : {}),
+                phoneEnc: encryptPhone(input.phone),
+                phoneHash,
+                phoneMasked: maskPhone(input.phone),
                 inviteCreatedAt: now,
                 inviteExpiresAt: now + INVITE_TTL_MS,
                 createdAt: now,
@@ -1215,6 +1386,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               rotateInvite(inviter, draft.users, draft.invitations, now, invite.groupId);
               user.inviteCode = generateInviteCode([...draft.users, user], draft.invitations);
               draft.users.push(user);
+              draft.smsLog = (draft.smsLog || []).filter((item) => !(item.type === 'attempt' && item.phoneHash === phoneHash));
               capInvitations(draft);
               return { user: { id: user.id, name: user.name }, group: { id: group.id, name: group.name } };
             });
@@ -1395,6 +1567,37 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             clearAuthFailures(req);
             securityLog('password_change', 'success', req);
             sendJson(res, 200, { token, ...sessionPayload(store.state, userId, groupId) });
+            return;
+          }
+
+          case '/api/profile/phone': {
+            req.auditEvent = 'phone_bind';
+            if (req.method !== 'PUT') throw methodNotAllowed(['PUT']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'phone_bind', 10);
+            const input = await readJson(req, context);
+            if (!isObject(input) || !isValidPhone(input.phone)) throw badInput('请输入正确的 11 位大陆手机号');
+            if (!isValidSmsCode(input.smsCode)) throw badInput('请输入 6 位数字短信验证码');
+            const phone = normalizePhone(input.phone);
+            const phoneHash = hashPhone(phone);
+            if (store.state.users.some((user) => user.id !== auth.user.id && user.phoneHash && samePhoneHash(user.phoneHash, phoneHash))) {
+              throw new HttpError(409, 'PHONE_ALREADY_BOUND', '该手机号已被其他账号绑定');
+            }
+            await verifySmsForAction(context, req, phone, phoneHash, input.smsCode.trim());
+            await mutate(context, (draft) => {
+              const { user, group } = assertDraftAuth(draft, auth);
+              if (draft.users.some((item) => item.id !== user.id && item.phoneHash && samePhoneHash(item.phoneHash, phoneHash))) {
+                throw new HttpError(409, 'PHONE_ALREADY_BOUND', '该手机号已被其他账号绑定');
+              }
+              user.phoneEnc = encryptPhone(phone);
+              user.phoneHash = phoneHash;
+              user.phoneMasked = maskPhone(phone);
+              draft.smsLog = (draft.smsLog || []).filter((item) => !(item.type === 'attempt' && item.phoneHash === phoneHash));
+              appendAudit(draft, 'phone_bind', user, { group, target: user });
+              return null;
+            });
+            securityLog('phone_bind', 'success', req, auth.user.id);
+            sendJson(res, 200, sessionPayload(store.state, auth.user.id, auth.group.id));
             return;
           }
 

@@ -16,13 +16,15 @@
     "migrate:mysql": "node scripts/admin-fc.js migrate"
   },
   "dependencies": {
+    "@alicloud/captcha20230305": "^1.1.5",
+    "@alicloud/dypnsapi20170525": "^3.0.0",
+    "@alicloud/openapi-client": "^0.4.15",
     "mysql2": "^3.27.0",
     "otpauth": "^9.6.0",
     "three": "^0.188.0"
   },
   "devDependencies": {
     "@alicloud/fc20230330": "^4.8.6",
-    "@alicloud/openapi-client": "^0.4.15",
     "@alicloud/rds20140815": "^16.4.4",
     "qrcode": "^1.5.4",
     "vite": "^6.3.0"

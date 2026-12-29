@@ -268,6 +268,7 @@ export function createCardSession({
       inviteCode: data.inviteCode,
       inviteExpiresAt: data.inviteExpiresAt ?? null,
       totpEnabled: Boolean(data.totpEnabled),
+      phoneMasked: typeof data.phoneMasked === 'string' && data.phoneMasked ? data.phoneMasked : null,
       cards: merge ? mergeCards(cards, current?.cards || []) : mergeCards(cards),
     };
     emitCards(current.cards);
@@ -322,6 +323,23 @@ export function createCardSession({
 
   async function register(details) {
     return (await request('/api/register', { method: 'POST', body: details, authenticated: false })).data;
+  }
+
+  async function getAuthConfig() {
+    return (await request('/api/auth-config', { authenticated: false, timeout: 8000 })).data;
+  }
+
+  async function sendSmsCode(details) {
+    return (await request('/api/sms/send', { method: 'POST', body: details, authenticated: false, timeout: 20000 })).data;
+  }
+
+  async function resetPasswordBySms(details) {
+    return (await request('/api/password/reset', { method: 'POST', body: details, authenticated: false, timeout: 20000 })).data;
+  }
+
+  async function updatePhone(details) {
+    const { data } = await request('/api/profile/phone', { method: 'PUT', body: details, timeout: 20000 });
+    return applySession(data, {});
   }
 
   async function deleteRemoteSession(logoutToken) {
@@ -636,6 +654,10 @@ export function createCardSession({
     restore,
     login,
     register,
+    getAuthConfig,
+    sendSmsCode,
+    resetPasswordBySms,
+    updatePhone,
     logout,
     updateProfile,
     updatePassword,

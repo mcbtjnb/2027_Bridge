@@ -172,6 +172,14 @@ async function deploy() {
     password,
     database: DB_NAME,
   };
+  let smsSecrets = {};
+  try {
+    const raw = JSON.parse(await readFile(path.join(os.homedir(), '.bridge-sms-secrets.json'), 'utf8'));
+    for (const [key, value] of Object.entries(raw || {})) {
+      if (/^(SMS_|CAPTCHA_)/.test(key) && typeof value === 'string' && value) smsSecrets[key] = value;
+    }
+  } catch {}
+  for (const value of Object.values(smsSecrets)) secrets.add(value);
   const input = {
     functionName: FUNCTION_NAME,
     description: '2027 Bridge API with SSE and MySQL',
@@ -196,6 +204,7 @@ async function deploy() {
       securityGroupId: SECURITY_GROUP_ID,
     }),
     environmentVariables: {
+      ...(existing?.environmentVariables || {}),
       NODE_ENV: 'production',
       HOST: '0.0.0.0',
       PORT: '9000',
@@ -207,6 +216,7 @@ async function deploy() {
       DB_USER: DB_USER,
       DB_PASSWORD: password,
       DB_NAME: DB_NAME,
+      ...smsSecrets,
     },
   };
   if (existing) {

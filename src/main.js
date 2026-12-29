@@ -318,6 +318,10 @@ function init() {
       return current;
     },
     onRegister: (details) => cardSession.register(details),
+    onGetAuthConfig: () => cardSession.getAuthConfig(),
+    onSendSms: (details) => cardSession.sendSmsCode(details),
+    onResetPassword: (details) => cardSession.resetPasswordBySms(details),
+    onBindPhone: (details) => cardSession.updatePhone(details),
     onRefreshSession: () => cardSession.refresh(),
     onUpdateProfile: async (displayName) => {
       const current = await cardSession.updateProfile(displayName);

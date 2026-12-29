@@ -1,0 +1,166 @@
+const CAPTCHA_SCRIPT_URL = 'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js';
+let scriptPromise = null;
+
+function loadCaptchaScript(prefix) {
+  if (typeof window !== 'undefined' && window.initAliyunCaptcha) return Promise.resolve();
+  if (scriptPromise) return scriptPromise;
+  scriptPromise = new Promise((resolve, reject) => {
+    window.AliyunCaptchaConfig = { region: 'cn', prefix };
+    const script = document.createElement('script');
+    script.type = 'text/javascript';
+    script.src = CAPTCHA_SCRIPT_URL;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      scriptPromise = null;
+      reject(new Error('人机验证组件加载失败，请检查网络后刷新重试。'));
+    };
+    document.head.append(script);
+  });
+  return scriptPromise;
+}
+
+export function createSmsFlow({ getConfig, sendSms } = {}) {
+  let config = null;
+  let configPromise = null;
+  let instance = null;
+  let activeCycle = null;
+  let destroyed = false;
+
+  const host = document.createElement('div');
+  host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:999999;';
+  host.innerHTML = '<div id="aliyun-captcha-element"></div><button id="aliyun-captcha-trigger" type="button" style="width:0;height:0;padding:0;border:0;opacity:0;" tabindex="-1" aria-hidden="true"></button>';
+  document.body.append(host);
+
+  function mountInstance() {
+    if (destroyed || !config?.captcha?.sceneId) return;
+    if (instance) {
+      try { instance.destroyCaptcha?.(); } catch {}
+      instance = null;
+    }
+    window.initAliyunCaptcha({
+      SceneId: config.captcha.sceneId,
+      mode: 'popup',
+      element: '#aliyun-captcha-element',
+      button: '#aliyun-captcha-trigger',
+      language: 'cn',
+      slideStyle: { width: 360, height: 40 },
+      getInstance: (ins) => { if (!destroyed) instance = ins; },
+      success: (captchaVerifyParam) => {
+        const cycle = activeCycle;
+        if (!cycle) return;
+        activeCycle = null;
+        cycle.resolve(captchaVerifyParam);
+        setTimeout(() => mountInstance(), 0);
+      },
+      fail: () => {},
+      onClose: (reason) => {
+        if (reason === 'userDismiss' && activeCycle) {
+          const cycle = activeCycle;
+          activeCycle = null;
+          cycle.reject(new Error('你已取消人机验证。'));
+          setTimeout(() => mountInstance(), 0);
+        }
+      },
+      onError: (info) => {
+        const cycle = activeCycle;
+        if (!cycle) return;
+        activeCycle = null;
+        cycle.reject(new Error('人机验证服务连接异常，请稍后重试。'));
+        setTimeout(() => mountInstance(), 0);
+      },
+    });
+  }
+
+  function ensureReady() {
+    if (!configPromise) {
+      configPromise = getConfig().then((value) => {
+        config = value;
+        if (!value?.smsEnabled || !value?.captcha?.sceneId || !value?.captcha?.prefix) {
+          throw new Error('短信验证暂未开放，请联系管理员 QQ 3550558896。');
+        }
+        return loadCaptchaScript(value.captcha.prefix).then(() => {
+          if (!window.initAliyunCaptcha) throw new Error('人机验证组件未正确加载，请刷新页面重试。');
+          mountInstance();
+        });
+      }).catch((error) => {
+        configPromise = null;
+        throw error;
+      });
+    }
+    return configPromise;
+  }
+
+  return {
+    preload() { ensureReady().catch(() => {}); },
+    async send(payload) {
+      if (activeCycle) throw new Error('人机验证正在进行中，请稍候。');
+      await ensureReady();
+      if (!instance) mountInstance();
+      const captchaVerifyParam = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (!activeCycle) return;
+          activeCycle = null;
+          mountInstance();
+          reject(new Error('人机验证超时，请重新点击获取验证码。'));
+        }, 90_000);
+        activeCycle = {
+          resolve: (value) => { clearTimeout(timer); resolve(value); },
+          reject: (error) => { clearTimeout(timer); reject(error); },
+        };
+        try {
+          if (typeof instance.startTracelessVerification === 'function') instance.startTracelessVerification();
+          else instance.show();
+        } catch {
+          clearTimeout(timer);
+          activeCycle = null;
+          reject(new Error('无法唤起人机验证，请刷新页面后重试。'));
+        }
+      });
+      if (destroyed) throw new Error('页面状态已变化，请重试。');
+      return sendSms({ ...payload, captchaVerifyParam });
+    },
+    destroy() {
+      destroyed = true;
+      if (activeCycle) {
+        activeCycle.reject(new Error('操作已取消'));
+        activeCycle = null;
+      }
+      try { instance?.destroyCaptcha?.(); } catch {}
+      instance = null;
+      host.remove();
+    },
+  };
+}
+
+export function createSmsCooldown(button, defaultLabel = '获取验证码') {
+  let timer = null;
+  let until = 0;
+  function render() {
+    const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    if (left > 0) {
+      button.textContent = `${left}s 后重发`;
+      button.disabled = true;
+    } else {
+      clearInterval(timer);
+      timer = null;
+      until = 0;
+      button.textContent = defaultLabel;
+    }
+  }
+  return {
+    start(seconds = 60) {
+      clearInterval(timer);
+      until = Date.now() + Math.max(1, Number(seconds) || 60) * 1000;
+      render();
+      timer = setInterval(render, 500);
+    },
+    sync() { if (until > Date.now()) render(); },
+    stop() {
+      clearInterval(timer);
+      timer = null;
+      until = 0;
+      button.textContent = defaultLabel;
+    },
+  };
+}

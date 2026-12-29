@@ -25,7 +25,7 @@
 
 .auth-profile-tabs {
   display: grid;
-  grid-template-columns: 1fr .8fr 1.1fr 1fr .9fr;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   border-bottom: 1px solid rgb(184 216 227 / 15%);
 }
 .auth-profile-tabs button {
