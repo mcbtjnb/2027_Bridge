@@ -857,6 +857,13 @@ export function createKiosk({ manager, unlocked = false } = {}) {
     shutterProxy.userData.label = UNLOCKED_TEXT;
   };
 
+  const lock = () => {
+    unlockedState = false;
+    shutterOpen = false;
+    shutterInteractive.label = LOCKED_TEXT;
+    shutterProxy.userData.label = LOCKED_TEXT;
+  };
+
   const interactives = [
     shutterInteractive,
     {
@@ -903,6 +910,7 @@ export function createKiosk({ manager, unlocked = false } = {}) {
     deliverCard: delivery.deliverCard,
     isDelivering: delivery.isDelivering,
     unlock,
+    lock,
     isUnlocked: () => unlockedState,
     setCards: cardWall.setCards,
   };

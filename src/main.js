@@ -164,6 +164,15 @@ function init() {
     root: app,
     onOpen: () => showHint('正在查看全部贺卡', false),
     onClose: () => { needsRender = true; showHint(); },
+    onDelete: async (cardId) => {
+      try {
+        await cardSession.deleteCard(cardId);
+        showHint('贺卡已撤下', false);
+      } catch (error) {
+        showHint(error.message || '撤卡失败，请重试', false);
+        throw error;
+      }
+    },
   });
   const syncCards = (cards) => {
     kiosk.setCards(cards);
@@ -173,6 +182,7 @@ function init() {
   syncCards([]);
   let sceneReady = false;
   let authenticated = false;
+  let adminAccess = false;
   let pendingSync = null;
   let sessionSequence = 0;
   let authUI;
@@ -180,7 +190,7 @@ function init() {
   function syncEntrance() {
     const ready = sceneReady && authenticated;
     cardComposer.trigger.classList.toggle('is-ready', ready);
-    cardLibrary.trigger.classList.toggle('is-ready', ready && kiosk.isUnlocked());
+    cardLibrary.trigger.classList.toggle('is-ready', ready && (adminAccess || kiosk.isUnlocked()));
   }
   const cancelUnlock = kiosk.isUnlocked() ? () => {} : scheduleNewYearUnlock(() => {
     fireworks.start();
@@ -252,6 +262,9 @@ function init() {
     cardComposer.reset();
     cardComposer.setUsername(current.user.name);
     authenticated = true;
+    adminAccess = Boolean(current.isAdmin);
+    cardLibrary.setAdmin(adminAccess);
+    if (adminAccess) kiosk.unlock();
     needsRender = true;
     syncEntrance();
   }
@@ -259,6 +272,9 @@ function init() {
   function leaveSession() {
     sessionSequence += 1;
     authenticated = false;
+    adminAccess = false;
+    cardLibrary.setAdmin(false);
+    if (!previewUnlocked && Date.now() < NEW_YEAR_AT) kiosk.lock();
     pendingSync = null;
     cardComposer.reset();
     cardComposer.setUsername('河畔来信者');
@@ -290,7 +306,7 @@ function init() {
     onLogin: async (details) => {
       const current = await cardSession.login(details);
       if (!current) throw new Error('页面正在关闭，请稍后重试');
-      if (current.mfaRequired) return current;
+      if (current.mfaRequired || current.groupSelectionRequired) return current;
       enterSession(current);
       return current;
     },
@@ -302,6 +318,8 @@ function init() {
       return current;
     },
     onUpdatePassword: (details) => cardSession.updatePassword(details),
+    onSwitchGroup: (groupId) => cardSession.switchGroup(groupId),
+    onJoinGroup: (inviteCode) => cardSession.joinGroup(inviteCode),
     onSetupTotp: (currentPassword) => cardSession.setupTotp(currentPassword),
     onEnableTotp: (code) => cardSession.enableTotp(code),
     onDisableTotp: (details) => cardSession.disableTotp(details),
@@ -351,7 +369,7 @@ function init() {
 
   function activate(entry) {
     if (!entry || kiosk.isDelivering()) return;
-    if (entry.id === 'kiosk-shutter' && kiosk.isUnlocked()) {
+    if (entry.id === 'kiosk-shutter' && (adminAccess || kiosk.isUnlocked())) {
       cardLibrary.open();
       announcement.textContent = '正在打开新年贺卡墙';
       return;

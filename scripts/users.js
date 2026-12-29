@@ -365,6 +365,7 @@ async function main() {
         const user = {
           id: randomUUID(),
           groupId: group.id,
+          memberships: [group.id],
           name: fields.name,
           normalizedName: fields.normalizedName,
           salt: credentials.salt,

@@ -4,7 +4,7 @@ import { PASSWORD_RULES, PASSWORD_SUGGESTION, passwordIsStrong, formatInviteInpu
 import { assetUrl } from '../config.js';
 
 const EYE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg>';
-const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const DESCRIPTIONS = {
   displayName: '用于登录，也作为贺卡的默认署名',
   password: '使用已登记的密码',
@@ -12,6 +12,7 @@ const DESCRIPTIONS = {
   newPassword: '8–64 位，同时包含大写字母、小写字母和数字',
   confirmPassword: '再次输入设置的密码',
   totpCode: '输入 Authenticator 中的 6 位动态码，或一次性恢复码',
+  loginGroupId: '选择本次登录要进入的分组',
 };
 const DEFAULT_DESCRIPTIONS = {
   login: DESCRIPTIONS.displayName,
@@ -43,6 +44,8 @@ export function createAuthUI({
   onRefreshSession,
   onUpdateProfile,
   onUpdatePassword,
+  onSwitchGroup,
+  onJoinGroup,
   onSetupTotp,
   onEnableTotp,
   onDisableTotp,
@@ -74,6 +77,11 @@ export function createAuthUI({
               <span class="auth-control"><input name="displayName" type="text" required maxlength="20" autocomplete="username" placeholder="输入用户名" aria-describedby="auth-displayName-description"></span>
             </label>
             ${passwordField('password', '密码', 'current-password', true)}
+            <label class="auth-field" data-login-group-field hidden>
+              <span class="auth-row-frame" aria-hidden="true"></span>
+              <span class="auth-field-label">进入分组</span>
+              <span class="auth-control"><select name="loginGroupId" aria-label="选择要进入的分组"></select></span>
+            </label>
             <label class="auth-field" data-mfa-field hidden>
               <span class="auth-row-frame" aria-hidden="true"></span>
               <span class="auth-field-label">动态码</span>
@@ -116,7 +124,7 @@ export function createAuthUI({
     </section>`;
   root.append(gate);
 
-  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite });
+  const profile = createProfileCenter({ root, onLogout, onRefreshSession, onUpdateProfile, onUpdatePassword, onSwitchGroup, onJoinGroup, onSetupTotp, onEnableTotp, onDisableTotp, onRotateInvite });
   const forms = {
     login: gate.querySelector('.auth-login-form'),
     register: gate.querySelector('.auth-register-form'),
@@ -127,6 +135,8 @@ export function createAuthUI({
     register: Object.fromEntries(['inviteCode', 'displayName', 'newPassword', 'confirmPassword'].map((name) => [name, forms.register.elements[name]])),
   };
   fields.login.totpCode = forms.login.elements.totpCode;
+  fields.login.loginGroupId = forms.login.elements.loginGroupId;
+  const loginGroupField = forms.login.querySelector('[data-login-group-field]');
   const mfaField = forms.login.querySelector('[data-mfa-field]');
   const mfaCancelButton = forms.login.querySelector('[data-mfa-cancel]');
   for (const [name, form] of Object.entries(forms)) {
@@ -151,20 +161,32 @@ export function createAuthUI({
     fields.login.displayName.closest('label').hidden = false;
     fields.login.password.closest('label').hidden = false;
     mfaField.hidden = true;
+    loginGroupField.hidden = true;
     mfaCancelButton.hidden = true;
     fields.login.totpCode.value = '';
+    fields.login.loginGroupId.replaceChildren();
   }
 
-  function showMfaStep(token) {
-    pendingMfaToken = token;
+  function showMfaStep(response) {
+    pendingMfaToken = response.preAuthToken;
     fields.login.displayName.closest('label').hidden = true;
     fields.login.password.closest('label').hidden = true;
-    mfaField.hidden = false;
+    mfaField.hidden = !response.mfaRequired;
     mfaCancelButton.hidden = false;
     fields.login.totpCode.value = '';
+    const groups = response.groups || [];
+    loginGroupField.hidden = groups.length < 2;
+    fields.login.loginGroupId.replaceChildren(...groups.map((group) => {
+      const option = document.createElement('option');
+      option.value = group.id;
+      option.textContent = group.name;
+      return option;
+    }));
     forms.login.querySelector('[data-submit-label]').textContent = '验证并进入';
-    setMessage('密码已验证，请输入 Authenticator 中的动态码或一次性恢复码。', 'success');
-    focus(fields.login.totpCode);
+    setMessage(response.mfaRequired
+      ? '密码已验证，请输入 Authenticator 中的动态码或一次性恢复码。'
+      : '密码已验证，请选择要进入的分组。', 'success');
+    focus(response.mfaRequired ? fields.login.totpCode : fields.login.loginGroupId);
   }
 
   function setDescription(text) {
@@ -204,7 +226,7 @@ export function createAuthUI({
     pending = value;
     gate.classList.toggle('is-restoring', value);
     activeForm().setAttribute('aria-busy', String(value));
-    activeForm().querySelectorAll('input, button').forEach((control) => { control.disabled = value; });
+    activeForm().querySelectorAll('input, button, select').forEach((control) => { control.disabled = value; });
     const submitLabel = activeForm().querySelector('[data-submit-label]');
     if (submitLabel) submitLabel.textContent = value
       ? label || (mode === 'login' ? (pendingMfaToken ? '正在验证动态码' : '正在进入') : '正在注册')
@@ -292,7 +314,7 @@ export function createAuthUI({
     const displayName = fields.login.displayName.value.trim();
     const password = fields.login.password.value;
     const code = fields.login.totpCode.value.trim();
-    if (pendingMfaToken && !code) {
+    if (pendingMfaToken && !mfaField.hidden && !code) {
       setMessage('请输入动态码或一次性恢复码。');
       focus(fields.login.totpCode);
       return;
@@ -304,14 +326,18 @@ export function createAuthUI({
     }
     const sequence = ++submitSequence;
     setMessage();
-    setPending(true, pendingMfaToken ? '正在验证动态码' : '正在进入');
+    setPending(true, pendingMfaToken ? '正在验证' : '正在进入');
     try {
-      const details = pendingMfaToken ? { preAuthToken: pendingMfaToken, code } : { displayName, password };
+      const details = pendingMfaToken ? {
+        preAuthToken: pendingMfaToken,
+        ...(!mfaField.hidden ? { code } : {}),
+        ...(!loginGroupField.hidden ? { groupId: fields.login.loginGroupId.value } : {}),
+      } : { displayName, password };
       const current = await onLogin(details);
       if (sequence !== submitSequence) return;
-      if (current.mfaRequired) {
+      if (current.mfaRequired || current.groupSelectionRequired) {
         setPending(false);
-        showMfaStep(current.preAuthToken);
+        showMfaStep(current);
       } else {
         pendingMfaToken = null;
         completeLogin(current);
@@ -326,7 +352,7 @@ export function createAuthUI({
       }
       setPending(false);
       setMessage(error.message || '连接失败，请稍后重试。');
-      focus(pendingMfaToken ? fields.login.totpCode : error.status === 403 ? fields.login.password : activeSubmit());
+      focus(pendingMfaToken ? (mfaField.hidden ? fields.login.loginGroupId : fields.login.totpCode) : error.status === 403 ? fields.login.password : activeSubmit());
     }
   }, { signal });
 

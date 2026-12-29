@@ -87,8 +87,17 @@ function normalizeCard(value) {
   const pattern = PAPER_PATTERNS.find((item) => item.pattern === value.paper?.pattern);
   if (!color || !pattern) throw new Error('贺卡卡纸无效');
   const authorName = text('authorName', 20, !value.anonymous);
+  let authorUser;
+  if (value.authorUser !== undefined) {
+    if (!value.authorUser || typeof value.authorUser !== 'object' || typeof value.authorUser.id !== 'string' ||
+        !value.authorUser.id || typeof value.authorUser.name !== 'string' || !value.authorUser.name) {
+      throw new Error('贺卡作者账号信息无效');
+    }
+    authorUser = { id: value.authorUser.id, name: value.authorUser.name };
+  }
   return {
     id: value.id,
+    ...(authorUser ? { authorUser } : {}),
     createdAt: new Date(time).toISOString(),
     recipient: text('recipient', 20),
     subject: text('subject', 40),
@@ -245,10 +254,17 @@ export function createCardSession({
       throw new ApiError(500, 'INVALID_RESPONSE', '登录响应不完整，请重试');
     }
     validateStrings(data);
+    const groups = (Array.isArray(data.groups) ? data.groups : [data.group]).map((group) => ({ id: group.id, name: group.name }));
+    if (groups.some((group) => typeof group.id !== 'string' || !group.id || typeof group.name !== 'string' || !group.name) ||
+        new Set(groups.map((group) => group.id)).size !== groups.length || !groups.some((group) => group.id === data.group.id)) {
+      throw new ApiError(500, 'INVALID_RESPONSE', '分组列表不完整，请重试');
+    }
     const cards = normalizeCards(data.cards);
     current = {
       user: { id: data.user.id, name: data.user.name },
       group: { id: data.group.id, name: data.group.name },
+      groups,
+      isAdmin: Boolean(data.isAdmin),
       inviteCode: data.inviteCode,
       inviteExpiresAt: data.inviteExpiresAt ?? null,
       totpEnabled: Boolean(data.totpEnabled),
@@ -273,7 +289,7 @@ export function createCardSession({
   }
 
   function applyRotatedSession(data) {
-    const next = applySession(data, { merge: true });
+    const next = applySession(data, {});
     if (typeof data.token === 'string' && data.token && data.token !== token) {
       token = data.token;
       writeToken(token);
@@ -297,7 +313,9 @@ export function createCardSession({
   async function login(details) {
     invalidate();
     const { data } = await request('/api/session', { method: 'POST', body: details, authenticated: false });
-    if (data.mfaRequired === true && typeof data.preAuthToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(data.preAuthToken)) return data;
+    if ((data.mfaRequired === true || data.groupSelectionRequired === true) && typeof data.preAuthToken === 'string' &&
+        /^[A-Za-z0-9_-]{43}$/.test(data.preAuthToken) && Array.isArray(data.groups) &&
+        data.groups.every((group) => typeof group?.id === 'string' && group.id && typeof group.name === 'string' && group.name)) return data;
     if (typeof data.token !== 'string' || !data.token) throw new ApiError(500, 'INVALID_RESPONSE', '登录响应缺少会话凭证');
     return acceptSession(data, data.token, { notify: true });
   }
@@ -343,18 +361,45 @@ export function createCardSession({
     return mergeCard(data.card);
   }
 
+  async function switchGroup(groupId) {
+    const { data } = await request('/api/profile/group', { method: 'PUT', body: { groupId } });
+    const next = applySession(data);
+    connectEvents();
+    return next;
+  }
+
+  async function joinGroup(inviteCode) {
+    const { data } = await request('/api/profile/groups', { method: 'POST', body: { inviteCode } });
+    const next = applySession(data);
+    connectEvents();
+    return next;
+  }
+
+  function removeCard(cardId) {
+    if (!current) return;
+    current = { ...current, cards: current.cards.filter((card) => card.id !== cardId) };
+    emitCards(current.cards);
+  }
+
+  async function deleteCard(cardId) {
+    if (!current?.isAdmin) throw new ApiError(403, 'ADMIN_REQUIRED', '需要管理员权限');
+    const { data } = await request('/api/cards', { method: 'DELETE', body: { cardId } });
+    if (!data.deleted) throw new ApiError(500, 'INVALID_RESPONSE', '撤卡响应不完整');
+    removeCard(cardId);
+  }
+
   async function refresh() {
     if (!token || destroyed) return null;
     const sequence = ++refreshSequence;
     const { data } = await request('/api/session');
     if (sequence !== refreshSequence) throw staleError();
-    return applySession(data, { merge: true });
+    return applySession(data, {});
   }
 
   async function updateProfile(displayName) {
     refreshSequence += 1;
     const { data } = await request('/api/profile', { method: 'PATCH', body: { displayName } });
-    return applySession(data, { merge: true });
+    return applySession(data, {});
   }
 
   async function updatePassword(details) {
@@ -387,7 +432,7 @@ export function createCardSession({
   async function rotateInvite(currentPassword) {
     refreshSequence += 1;
     const { data } = await request('/api/profile/invite', { method: 'POST', body: { currentPassword } });
-    if (data.user && data.group && Array.isArray(data.cards)) return applySession(data, { merge: true });
+    if (data.user && data.group && Array.isArray(data.cards)) return applySession(data, {});
     if (typeof data.inviteCode !== 'string' || !current) throw new ApiError(500, 'INVALID_RESPONSE', '邀请码响应不完整，请刷新重试');
     current = { ...current, inviteCode: data.inviteCode, inviteExpiresAt: data.inviteExpiresAt ?? null };
     return current;
@@ -448,14 +493,15 @@ export function createCardSession({
               buffer = buffer.slice(boundary + 2);
               if (block.length > MAX_EVENT_LENGTH) throw new Error('事件内容过大');
               const event = parseEvent(block);
-              if (!['cards', 'card', 'ready'].includes(event.name) || !event.data) continue;
+              if (!['cards', 'card', 'cardDeleted', 'ready'].includes(event.name) || !event.data) continue;
               try {
                 const data = JSON.parse(event.data);
                 if (event.name === 'card') mergeCard(data.card);
+                else if (event.name === 'cardDeleted' && typeof data.cardId === 'string') removeCard(data.cardId);
                 else if (data.cards !== undefined) {
                   const cards = normalizeCards(data.cards);
                   if (!active()) return;
-                  current = current ? { ...current, cards: mergeCards(cards, current.cards) } : current;
+                  current = current ? { ...current, cards: mergeCards(cards) } : current;
                   if (current) emitCards(current.cards);
                 }
               } catch {}
@@ -536,6 +582,9 @@ export function createCardSession({
     disableTotp,
     rotateInvite,
     saveCard,
+    switchGroup,
+    joinGroup,
+    deleteCard,
     refresh,
     get current() { return current; },
     get hasToken() { return Boolean(token); },

@@ -954,6 +954,11 @@ textarea.cc-input {
   text-align: right;
 }
 
+.cl-author-account { margin: 14px 0 0; color: #6a5547; font-size: 11px; }
+.cl-delete { margin-top: 8px; padding: 6px 10px; border: 1px solid rgb(128 54 45 / 35%); color: #80362d; background: rgb(128 54 45 / 6%); font-size: 11px; cursor: pointer; }
+.cl-delete:hover:not(:disabled) { background: rgb(128 54 45 / 12%); }
+.cl-delete:disabled { cursor: wait; opacity: .55; }
+
 .cl-empty {
   padding: clamp(44px, 10vh, 96px) 20px;
   text-align: center;

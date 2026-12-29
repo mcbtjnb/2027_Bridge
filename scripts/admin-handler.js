@@ -34,6 +34,7 @@ async function seedTest(store, input) {
     const user = {
       id: randomUUID(),
       groupId: group.id,
+      memberships: [group.id],
       name,
       normalizedName: normalizeName(name),
       salt: credentials.salt,
@@ -62,6 +63,11 @@ async function cleanupTest(store) {
     };
     draft.groups = draft.groups.filter((item) => item.id !== group.id);
     draft.users = draft.users.filter((user) => user.groupId !== group.id);
+    for (const user of draft.users) {
+      if (!Array.isArray(user.memberships)) continue;
+      user.memberships = user.memberships.filter((id) => id !== group.id);
+      if (user.groupId === group.id && user.memberships.length) user.groupId = user.memberships[0];
+    }
     draft.sessions = draft.sessions.filter((session) => session.groupId !== group.id);
     draft.cards = draft.cards.filter((card) => card.groupId !== group.id);
     draft.invitations = draft.invitations.filter((record) => record.groupId !== group.id);
@@ -85,6 +91,7 @@ async function createUser(store, input) {
     const user = {
       id: randomUUID(),
       groupId: group.id,
+      memberships: [group.id],
       name,
       normalizedName: normalizeName(name),
       salt: credentials.salt,
@@ -108,6 +115,16 @@ async function createUser(store, input) {
   return result;
 }
 
+async function grantAdmin(store, input) {
+  const name = input.name || '管理员';
+  return store.mutate((draft) => {
+    const user = draft.users.find((item) => item.normalizedName === normalizeName(name));
+    if (!user) throw new Error('未找到该用户');
+    user.role = 'admin';
+    return { name: user.name, role: user.role };
+  });
+}
+
 export async function handler(event) {
   let store;
   try {
@@ -118,6 +135,7 @@ export async function handler(event) {
     if (input.action === 'seed-test') result = await seedTest(store, input);
     else if (input.action === 'cleanup-test') result = await cleanupTest(store);
     else if (input.action === 'create-user') result = await createUser(store, input);
+    else if (input.action === 'grant-admin') result = await grantAdmin(store, input);
     else if (input.action === 'migrate') result = await store.importState(input.state);
     else throw new Error('未知管理操作');
     return { ok: true, result };

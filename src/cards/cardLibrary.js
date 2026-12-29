@@ -47,8 +47,12 @@ function normalizeRecord(value) {
   const paper = normalizePaper(value.paper);
   if (Number.isNaN(time) || !paper) return null;
   const createdAt = new Date(time).toISOString();
+  const authorUser = value.authorUser && typeof value.authorUser.id === 'string' && typeof value.authorUser.name === 'string'
+    ? { id: value.authorUser.id, name: value.authorUser.name }
+    : null;
   return {
     key: typeof value.id === 'string' && value.id ? value.id : `${createdAt}|${value.recipient}|${value.subject}`,
+    authorUser,
     recipient: value.recipient.trim(),
     subject: value.subject.trim(),
     body: value.body.trim(),
@@ -69,6 +73,7 @@ export function createCardLibrary({
   root,
   onOpen = () => {},
   onClose = () => {},
+  onDelete = async () => {},
 } = {}) {
   if (!root || typeof root.appendChild !== 'function') {
     throw new TypeError('createCardLibrary 需要一个有效的 root 容器。');
@@ -76,6 +81,8 @@ export function createCardLibrary({
 
   const openCallback = typeof onOpen === 'function' ? onOpen : () => {};
   const closeCallback = typeof onClose === 'function' ? onClose : () => {};
+  const deleteCallback = typeof onDelete === 'function' ? onDelete : async () => {};
+  let admin = false;
 
   const uid = `cl-${++instanceCount}`;
   const id = (name) => `${uid}-${name}`;
@@ -196,6 +203,17 @@ export function createCardLibrary({
 
     foot.append(senderWrap, dateLabel);
     article.append(recipient, subject, body, foot);
+    if (admin) {
+      const account = document.createElement('p');
+      account.className = 'cl-author-account';
+      account.textContent = `实际用户：${card.authorUser?.name || '账号已移除'}`;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'cl-delete';
+      remove.dataset.clDelete = card.key;
+      remove.textContent = '撤下贺卡';
+      article.append(account, remove);
+    }
     item.append(article);
     return item;
   }
@@ -256,12 +274,20 @@ export function createCardLibrary({
     renderCards();
   }
 
+  function setAdmin(value) {
+    admin = Boolean(value);
+    renderedSignature = null;
+    sourceSignature = null;
+    dirty = true;
+    if (isOpen) renderLatest();
+  }
+
   function update(nextCards) {
     if (destroyed) return;
     const input = Array.isArray(nextCards) ? nextCards : [];
     const signature = JSON.stringify(input.map((card) => [
       card?.id, card?.recipient, card?.subject, card?.body, card?.anonymous,
-      card?.authorName, card?.createdAt, card?.paper?.color, card?.paper?.pattern,
+      card?.authorName, card?.authorUser?.id, card?.authorUser?.name, card?.createdAt, card?.paper?.color, card?.paper?.pattern,
     ]));
     if (signature === sourceSignature) return;
     sourceSignature = signature;
@@ -359,8 +385,20 @@ export function createCardLibrary({
     pressedOnOverlay = event.target === overlay;
   }, { signal });
 
-  overlay.addEventListener('click', (event) => {
+  overlay.addEventListener('click', async (event) => {
     const target = event.target && typeof event.target.closest === 'function' ? event.target : null;
+    const deleteNode = admin && target ? target.closest('[data-cl-delete]') : null;
+    if (deleteNode) {
+      deleteNode.disabled = true;
+      deleteNode.textContent = '正在撤下';
+      try {
+        await deleteCallback(deleteNode.dataset.clDelete);
+      } catch {
+        deleteNode.disabled = false;
+        deleteNode.textContent = '撤下贺卡';
+      }
+      return;
+    }
     const actionNode = target ? target.closest('[data-cl-action="close"]') : null;
     if (actionNode && overlay.contains(actionNode)) {
       pressedOnOverlay = false;
@@ -418,6 +456,7 @@ export function createCardLibrary({
     open,
     close,
     update,
+    setAdmin,
     destroy,
     get isOpen() {
       return isOpen;

@@ -1,5 +1,5 @@
 import './profile.css';
-import { PASSWORD_RULES, PASSWORD_SUGGESTION, passwordIsStrong } from './password.js';
+import { PASSWORD_RULES, PASSWORD_SUGGESTION, passwordIsStrong, formatInviteInput } from './password.js';
 
 function focus(node) {
   try { node?.focus({ preventScroll: true }); } catch { node?.focus(); }
@@ -11,6 +11,8 @@ export function createProfileCenter({
   onRefreshSession,
   onUpdateProfile,
   onUpdatePassword,
+  onSwitchGroup = async () => { throw new Error('分组切换暂不可用'); },
+  onJoinGroup = async () => { throw new Error('加入分组暂不可用'); },
   onSetupTotp = async () => { throw new Error('动态验证暂不可用'); },
   onEnableTotp = async () => { throw new Error('动态验证暂不可用'); },
   onDisableTotp = async () => { throw new Error('动态验证暂不可用'); },
@@ -31,10 +33,24 @@ export function createProfileCenter({
     <section class="auth-session-menu" id="auth-profile-menu" role="dialog" aria-label="个人中心" hidden>
       <header class="auth-profile-heading"><span>个人中心</span><h2 data-session-menu-name></h2><p data-session-menu-group></p></header>
       <div class="auth-profile-tabs" role="tablist" aria-label="账号设置">
+        <button type="button" role="tab" id="auth-tab-groups" aria-controls="auth-panel-groups" data-profile-tab="groups">我的分组</button>
         <button type="button" role="tab" id="auth-tab-invite" aria-controls="auth-panel-invite" data-profile-tab="invite">邀请码</button>
         <button type="button" role="tab" id="auth-tab-name" aria-controls="auth-panel-name" data-profile-tab="name">修改用户名</button>
         <button type="button" role="tab" id="auth-tab-password" aria-controls="auth-panel-password" data-profile-tab="password">修改密码</button>
         <button type="button" role="tab" id="auth-tab-totp" aria-controls="auth-panel-totp" data-profile-tab="totp">动态验证</button>
+      </div>
+      <div class="auth-profile-panel" role="tabpanel" id="auth-panel-groups" aria-labelledby="auth-tab-groups" data-profile-panel="groups" hidden>
+        <form class="auth-profile-form" data-group-switch-form novalidate>
+          <label>当前分组<select name="groupId" aria-label="选择要切换的分组"></select></label>
+          <button class="auth-profile-action" type="submit">切换分组</button>
+          <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
+        </form>
+        <form class="auth-profile-form" data-group-join-form novalidate>
+          <label>新分组邀请码<input name="inviteCode" type="text" required maxlength="14" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></label>
+          <button class="auth-profile-action" type="submit">加入并进入新分组</button>
+          <p class="auth-profile-help">加入时会使用邀请人提供的一次性邀请码，旧分组仍然保留。</p>
+          <p class="auth-profile-status" data-form-status role="alert" aria-live="polite"></p>
+        </form>
       </div>
       <form class="auth-profile-panel auth-profile-form" role="tabpanel" id="auth-panel-invite" aria-labelledby="auth-tab-invite" data-profile-panel="invite" data-invite-form novalidate>
         <span class="auth-profile-label">你的邀请码</span>
@@ -115,6 +131,9 @@ export function createProfileCenter({
   const nameConfirmation = aside.querySelector('[data-name-confirm]');
   const nameConfirmButton = aside.querySelector('[data-name-confirm-submit]');
   const passwordForm = aside.querySelector('[data-profile-panel="password"]');
+  const groupSwitchForm = aside.querySelector('[data-group-switch-form]');
+  const groupJoinForm = aside.querySelector('[data-group-join-form]');
+  let groupSignature = '';
   const totpStartForm = aside.querySelector('[data-totp-start-form]');
   const totpEnableForm = aside.querySelector('[data-totp-enable-form]');
   const totpDisableForm = aside.querySelector('[data-totp-disable-form]');
@@ -138,6 +157,21 @@ export function createProfileCenter({
     if (!value) return '有效期：直至使用或主动轮换。';
     const time = new Date(value).getTime();
     return Number.isFinite(time) ? `有效期至：${new Date(time).toLocaleString('zh-CN')}。` : '有效期：暂未提供。';
+  }
+
+  function renderGroups() {
+    const groups = current?.groups || (current ? [current.group] : []);
+    const signature = JSON.stringify(groups);
+    if (signature !== groupSignature) {
+      groupSignature = signature;
+      groupSwitchForm.elements.groupId.replaceChildren(...groups.map((group) => {
+        const option = document.createElement('option');
+        option.value = group.id;
+        option.textContent = group.name;
+        return option;
+      }));
+    }
+    groupSwitchForm.elements.groupId.value = current?.group.id || '';
   }
 
   function renderTotp() {
@@ -172,6 +206,7 @@ export function createProfileCenter({
     inviteExpiry.textContent = inviteExpiryText(current.inviteExpiresAt);
     copyButton.disabled = !current.inviteCode;
     if (document.activeElement !== nameForm.elements.displayName) nameForm.elements.displayName.value = current.user.name;
+    renderGroups();
     renderTotp();
   }
 
@@ -268,7 +303,7 @@ export function createProfileCenter({
   aside.querySelector('.auth-profile-tabs').addEventListener('keydown', (event) => {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    const tabs = ['invite', 'name', 'password', 'totp'];
+    const tabs = ['groups', 'invite', 'name', 'password', 'totp'];
     const offset = event.key === 'ArrowRight' ? 1 : -1;
     setTab(tabs[(tabs.indexOf(activeTab) + offset + tabs.length) % tabs.length], true);
   }, { signal });
@@ -371,6 +406,43 @@ export function createProfileCenter({
       setStatus(passwordForm, '密码已修改，其他设备已退出登录。', 'success');
     });
   }, { signal });
+
+  groupSwitchForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const groupId = groupSwitchForm.elements.groupId.value;
+    if (!groupId || groupId === current?.group.id) {
+      setStatus(groupSwitchForm, groupId ? '当前已经在该分组。' : '请选择分组。');
+      return;
+    }
+    runForm(groupSwitchForm, async (sequence) => {
+      const next = await onSwitchGroup(groupId);
+      if (sequence !== uiSequence) return;
+      setSession(next);
+      setStatus(groupSwitchForm, `已进入「${next.group.name}」。`, 'success');
+    });
+  }, { signal });
+
+  groupJoinForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const inviteCode = groupJoinForm.elements.inviteCode.value;
+    if (!inviteCode) {
+      setStatus(groupJoinForm, '请输入新分组的邀请码。');
+      focus(groupJoinForm.elements.inviteCode);
+      return;
+    }
+    runForm(groupJoinForm, async (sequence) => {
+      const next = await onJoinGroup(inviteCode);
+      if (sequence !== uiSequence) return;
+      groupJoinForm.reset();
+      setSession(next);
+      setStatus(groupJoinForm, `已加入并进入「${next.group.name}」。`, 'success');
+    });
+  }, { signal });
+  groupJoinForm.elements.inviteCode.addEventListener('input', (event) => {
+    event.target.value = formatInviteInput(event.target.value);
+    setStatus(groupJoinForm);
+  }, { signal });
+  groupSwitchForm.addEventListener('change', () => setStatus(groupSwitchForm), { signal });
 
   totpStartForm.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -508,7 +580,7 @@ export function createProfileCenter({
     closeMenu();
     aside.hidden = true;
     aside.querySelectorAll('[data-session-group], [data-session-name], [data-session-menu-name], [data-session-menu-group]').forEach((node) => { node.textContent = ''; });
-    [nameForm, passwordForm, inviteForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
+    [nameForm, passwordForm, inviteForm, groupSwitchForm, groupJoinForm, totpStartForm, totpEnableForm, totpDisableForm].forEach((form) => {
       form.reset();
       form.setAttribute('aria-busy', 'false');
       form.querySelectorAll('input, button').forEach((control) => { control.disabled = false; });
@@ -516,6 +588,8 @@ export function createProfileCenter({
     });
     nameConfirmation.querySelector('[data-name-confirm-value]').textContent = '';
     aside.querySelectorAll('[data-profile-rule]').forEach((node) => { node.dataset.met = 'false'; });
+    groupSignature = '';
+    renderGroups();
     totpPending = null;
     totpRecovery = [];
     totpEnableForm.querySelector('[data-totp-qr]').removeAttribute('src');

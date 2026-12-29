@@ -18,6 +18,7 @@ const SECURITY_GROUP_ID = 'sg-bp1dfsz48xb2fvx4h0kv';
 const FC = FCMod.default;
 const TEST_PASSWORD = 'BridgeTest123!';
 const secrets = new Set();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function loadClient() {
   const config = JSON.parse(await readFile(path.join(os.homedir(), '.aliyun', 'config.json'), 'utf8'));
@@ -137,8 +138,8 @@ async function loadMigration() {
 
 async function main() {
   const command = process.argv[2];
-  if (!['seed-test', 'cleanup-test', 'create-user', 'migrate'].includes(command)) {
-    console.log('用法：node scripts/admin-fc.js seed-test | cleanup-test | create-user | migrate');
+  if (!['seed-test', 'cleanup-test', 'create-user', 'grant-admin', 'migrate'].includes(command)) {
+    console.log('用法：node scripts/admin-fc.js seed-test | cleanup-test | create-user | grant-admin | migrate');
     return;
   }
   const fc = await loadClient();
@@ -152,12 +153,13 @@ async function main() {
   const environmentVariables = Object.fromEntries(['DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME']
     .map((key) => [key, environment[key]]));
   await ensureAdmin(fc, environmentVariables);
+  await sleep(3000);
   if (command === 'seed-test') {
     const result = await invoke(fc, { action: command, name: '__bridge_tester__', password: TEST_PASSWORD });
     return { ...result, password: TEST_PASSWORD, adminFunctionRetained: true };
   }
-  if (command === 'create-user') {
-    const result = await invoke(fc, { action: command });
+  if (['create-user', 'grant-admin'].includes(command)) {
+    const result = await invoke(fc, { action: command, name: process.argv[3] });
     await deleteAdmin(fc);
     return { ...result, adminFunctionDeleted: true };
   }

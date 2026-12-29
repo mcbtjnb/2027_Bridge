@@ -217,6 +217,12 @@ function checkUsers(users, groupIds, version) {
         user.inviteExpiresAt !== user.inviteCreatedAt + INVITE_TTL_MS)) {
       throw new Error('用户邀请码有效期无效');
     }
+    if (hasOwn(user, 'role') && !['admin', 'member'].includes(user.role)) throw new Error('用户角色无效');
+    if (hasOwn(user, 'memberships') && (!Array.isArray(user.memberships) || user.memberships.length === 0 ||
+        new Set(user.memberships).size !== user.memberships.length ||
+        user.memberships.some((id) => typeof id !== 'string' || !groupIds.has(id)) || !user.memberships.includes(user.groupId))) {
+      throw new Error('用户分组关系无效');
+    }
     if (hasOwn(user, 'totp') && (!isObject(user.totp) || typeof user.totp.secret !== 'string' ||
         user.totp.secret.length < 64 || user.totp.secret.length > 2048 || !isValidTimestamp(user.totp.enabledAt) ||
         !Number.isInteger(user.totp.lastCounter) || user.totp.lastCounter < -1 || !Array.isArray(user.totp.recoveryHashes) ||
@@ -233,12 +239,16 @@ function checkUsers(users, groupIds, version) {
   return usersById;
 }
 
+function belongsToGroup(user, groupId) {
+  return Array.isArray(user.memberships) ? user.memberships.includes(groupId) : user.groupId === groupId;
+}
+
 function checkSessions(sessions, usersById) {
   const tokenHashes = new Set();
   for (const session of sessions) {
     const user = isObject(session) ? usersById.get(session.userId) : null;
     if (!session || typeof session.tokenHash !== 'string' || !/^[0-9a-f]{64}$/.test(session.tokenHash) ||
-        !user || typeof session.groupId !== 'string' || user.groupId !== session.groupId ||
+        !user || typeof session.groupId !== 'string' || !belongsToGroup(user, session.groupId) ||
         !isValidTimestamp(session.createdAt) || !isValidTimestamp(session.expiresAt) || tokenHashes.has(session.tokenHash)) {
       throw new Error('存在格式错误或时间戳无效的会话记录');
     }
@@ -250,7 +260,7 @@ function checkSessions(sessions, usersById) {
   }
 }
 
-const CARD_KEYS = new Set(['id', 'groupId', 'createdAt', 'recipient', 'subject', 'body', 'anonymous', 'authorName', 'paper', 'userId', 'clientId']);
+const CARD_KEYS = new Set(['id', 'groupId', 'createdAt', 'recipient', 'subject', 'body', 'anonymous', 'authorName', 'authorAccount', 'paper', 'userId', 'clientId']);
 const PAPER_KEYS = ['color', 'colorName', 'pattern', 'patternName'];
 
 function checkCard(card, groupIds, usersById) {
@@ -266,6 +276,10 @@ function checkCard(card, groupIds, usersById) {
       throw new Error('存在字段越界的贺卡记录');
     }
   }
+  if (hasOwn(card, 'authorAccount') && (!isObject(card.authorAccount) || typeof card.authorAccount.id !== 'string' ||
+      !card.authorAccount.id || !isValidDisplayName(card.authorAccount.name))) {
+    throw new Error('贺卡作者账号快照无效');
+  }
   if (!isObject(card.paper) || Object.keys(card.paper).length !== PAPER_KEYS.length ||
       Object.keys(card.paper).some((key) => !PAPER_KEYS.includes(key)) ||
       card.paper.colorName !== PAPER_COLORS.get(card.paper.color) ||
@@ -278,7 +292,7 @@ function checkCard(card, groupIds, usersById) {
   if (hasClientId && !isValidClientId(card.clientId)) throw new Error('存在格式错误的贺卡 clientId');
   if (hasUserId) {
     const author = typeof card.userId === 'string' ? usersById.get(card.userId) : null;
-    if (!author || author.groupId !== card.groupId) throw new Error('存在 userId 无效或跨组的贺卡记录');
+    if (!author || !belongsToGroup(author, card.groupId)) throw new Error('存在 userId 无效或跨组的贺卡记录');
   }
   if (hasClientId && !hasUserId) throw new Error('带 clientId 的贺卡缺少 userId');
 }
@@ -317,7 +331,7 @@ function checkInvitations(invitations, groupIds, usersById) {
     }
     for (const [id, groupId] of [[item.inviterId, item.groupId], [item.inviteeId, item.groupId]]) {
       const user = usersById.get(id);
-      if (user && user.groupId !== groupId) throw new Error('邀请记录中的成员分组不一致');
+      if (user && !belongsToGroup(user, groupId)) throw new Error('邀请记录中的成员分组不一致');
     }
     ids.add(item.id);
     codeHashes.add(item.codeHash);
@@ -332,7 +346,7 @@ function checkIdempotency(records, groupIds, usersById, cardsByKey) {
     if (!isObject(record) || Object.keys(record).length !== 6 ||
         !['groupId', 'userId', 'clientId', 'requestHash', 'card', 'createdAt'].every((key) => hasOwn(record, key)) ||
         typeof record.groupId !== 'string' || !groupIds.has(record.groupId) ||
-        typeof record.userId !== 'string' || !usersById.has(record.userId) || usersById.get(record.userId).groupId !== record.groupId ||
+        typeof record.userId !== 'string' || !usersById.has(record.userId) || !belongsToGroup(usersById.get(record.userId), record.groupId) ||
         !isValidClientId(record.clientId) ||
         (record.requestHash !== '' && (typeof record.requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(record.requestHash))) ||
         !isValidIsoDate(record.createdAt)) {
@@ -522,6 +536,7 @@ function completeRuntimeState(draft, previous) {
     if (old && (old.salt !== user.salt || old.keyHash !== user.keyHash) && isDeepStrictEqual(old.kdf, user.kdf)) {
       user.kdf = { ...CURRENT_KDF };
     }
+    user.memberships = [...new Set([user.groupId, ...(user.memberships || [])])];
     if (user.totpPending && now - user.totpPending.createdAt > 10 * 60 * 1000) delete user.totpPending;
     if (old && old.inviteCode !== user.inviteCode) {
       user.inviteCreatedAt = now;
@@ -537,6 +552,11 @@ function completeRuntimeState(draft, previous) {
     user.inviteCode = generateInviteCode(draft.users, draft.invitations);
     user.inviteCreatedAt = now;
     user.inviteExpiresAt = now + INVITE_TTL_MS;
+  }
+  for (const card of [...draft.cards, ...draft.idempotency.map((record) => record.card)]) {
+    if (card.authorAccount || !card.userId) continue;
+    const author = previous.users.find((user) => user.id === card.userId);
+    if (author) card.authorAccount = { id: author.id, name: author.name };
   }
   const previousCardKeys = new Set(previous.cards.filter((card) => hasOwn(card, 'clientId'))
     .map((card) => JSON.stringify([card.groupId, card.userId, card.clientId])));

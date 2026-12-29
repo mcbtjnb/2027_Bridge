@@ -209,8 +209,15 @@ function validateDisplayName(value) {
 }
 
 function validateSessionInput(value) {
-  if (isObject(value) && typeof value.preAuthToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.preAuthToken) && validTotpCodeFormat(value.code)) {
-    return { preAuthToken: value.preAuthToken, code: value.code };
+  if (isObject(value) && typeof value.preAuthToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value.preAuthToken) &&
+      (value.code === undefined || validTotpCodeFormat(value.code)) &&
+      (value.groupId === undefined || (typeof value.groupId === 'string' && value.groupId.length >= 1 && value.groupId.length <= 64)) &&
+      (value.code !== undefined || value.groupId !== undefined)) {
+    return {
+      preAuthToken: value.preAuthToken,
+      ...(value.code !== undefined ? { code: value.code } : {}),
+      ...(value.groupId !== undefined ? { groupId: value.groupId } : {}),
+    };
   }
   const displayName = validateDisplayName(value);
   if (!isValidPassword(value.password)) throw badInput('密码长度须为 6–64 字');
@@ -274,8 +281,8 @@ function validateCardDraft(value) {
   };
 }
 
-function publicCard(card) {
-  return {
+function publicCard(card, state, viewer) {
+  const result = {
     id: card.id,
     createdAt: card.createdAt,
     recipient: card.recipient,
@@ -285,10 +292,13 @@ function publicCard(card) {
     ...(!card.anonymous && card.authorName ? { authorName: card.authorName } : {}),
     paper: { ...card.paper },
   };
+  const author = card.authorAccount || state?.users.find((user) => user.id === card.userId);
+  if (viewer?.role === 'admin' && author) result.authorUser = { id: author.id, name: author.name };
+  return result;
 }
 
-function groupCards(state, groupId) {
-  return state.cards.filter((card) => card.groupId === groupId).map(publicCard);
+function groupCards(state, groupId, viewer) {
+  return state.cards.filter((card) => card.groupId === groupId).map((card) => publicCard(card, state, viewer));
 }
 
 function capGroupCards(cards, groupId) {
@@ -312,12 +322,29 @@ function credentialVersion(user) {
   return JSON.stringify([user.salt, user.keyHash, user.kdf || null]);
 }
 
+function membershipIds(user) {
+  return Array.isArray(user.memberships) ? user.memberships : [user.groupId];
+}
+
+function hasGroupAccess(user, groupId) {
+  return membershipIds(user).includes(groupId);
+}
+
+function availableGroups(state, user) {
+  return membershipIds(user).map((id) => state.groups.find((group) => group.id === id))
+    .filter(Boolean).map((group) => ({ id: group.id, name: group.name }));
+}
+
+function requireAdmin(user) {
+  if (user.role !== 'admin') throw new HttpError(403, 'ADMIN_REQUIRED', '需要管理员权限');
+}
+
 function currentIdentity(state, tokenHash) {
   const session = state.sessions.find((item) => item.tokenHash === tokenHash);
   if (!session || session.mfaPending || session.expiresAt <= Date.now()) return null;
   const user = state.users.find((item) => item.id === session.userId);
   const group = state.groups.find((item) => item.id === session.groupId);
-  if (!user || !group || user.groupId !== group.id) return null;
+  if (!user || !group || !hasGroupAccess(user, group.id)) return null;
   return { session, user, group };
 }
 
@@ -522,7 +549,9 @@ function sessionPayload(state, userId, groupId) {
     inviteCode: formatInviteCode(user.inviteCode),
     inviteExpiresAt: inviteExpiresAt(user),
     totpEnabled: Boolean(user.totp),
-    cards: groupCards(state, groupId),
+    isAdmin: user.role === 'admin',
+    groups: availableGroups(state, user),
+    cards: groupCards(state, groupId, user),
   };
 }
 
@@ -546,22 +575,28 @@ function capSessions(draft, preferredTokenHash) {
   if (remove.size) draft.sessions = draft.sessions.filter((session) => !remove.has(session.tokenHash));
 }
 
-function createSession(draft, user) {
+function createSession(draft, user, groupId = user.groupId) {
+  if (!hasGroupAccess(user, groupId) || !draft.groups.some((group) => group.id === groupId)) {
+    throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
+  }
   const token = randomBytes(32).toString('base64url');
   const tokenHash = sha256(token);
   const now = Date.now();
   draft.sessions.push({
     tokenHash,
     userId: user.id,
-    groupId: user.groupId,
+    groupId,
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
   });
   capSessions(draft, tokenHash);
-  return { token, userId: user.id, groupId: user.groupId };
+  return { token, userId: user.id, groupId };
 }
 
-function createMfaChallenge(draft, user) {
+function createMfaChallenge(draft, user, groupId = user.groupId) {
+  if (!hasGroupAccess(user, groupId) || !draft.groups.some((group) => group.id === groupId)) {
+    throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
+  }
   const token = randomBytes(32).toString('base64url');
   const tokenHash = sha256(token);
   const now = Date.now();
@@ -575,7 +610,7 @@ function createMfaChallenge(draft, user) {
   draft.sessions.push({
     tokenHash,
     userId: user.id,
-    groupId: user.groupId,
+    groupId,
     createdAt: now,
     expiresAt: now + 5 * 60 * 1000,
     mfaPending: true,
@@ -795,7 +830,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
 
   const validClientSession = (client) => {
     const identity = currentIdentity(store.state, client.tokenHash);
-    return identity && identity.user.id === client.userId && credentialVersion(identity.user) === client.credentialVersion;
+    return identity && identity.user.id === client.userId && identity.group.id === client.groupId && credentialVersion(identity.user) === client.credentialVersion;
   };
   const closeSse = (client, destroy = false) => {
     client.cleanup?.();
@@ -845,9 +880,23 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
   const broadcastCard = (groupId, card) => {
     const clients = sseGroups.get(groupId);
     if (!clients) return;
-    const chunk = `event: card\ndata: ${JSON.stringify({ card })}\n\n`;
     for (const client of [...clients]) {
-      if (writeSse(client, chunk)) client.snapshot = JSON.stringify(groupCards(store.state, groupId));
+      const identity = currentIdentity(store.state, client.tokenHash);
+      const publicData = publicCard(card, store.state, identity?.user);
+      if (writeSse(client, `event: card\ndata: ${JSON.stringify({ card: publicData })}\n\n`)) {
+        client.snapshot = JSON.stringify(groupCards(store.state, groupId, identity?.user));
+      }
+    }
+  };
+
+  const broadcastCardDeletion = (groupId, cardId) => {
+    const clients = sseGroups.get(groupId);
+    if (!clients) return;
+    for (const client of [...clients]) {
+      const identity = currentIdentity(store.state, client.tokenHash);
+      if (writeSse(client, `event: cardDeleted\ndata: ${JSON.stringify({ cardId })}\n\n`)) {
+        client.snapshot = JSON.stringify(groupCards(store.state, groupId, identity?.user));
+      }
     }
   };
 
@@ -859,7 +908,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
       await store.refresh();
       reconcileSse();
       for (const client of [...sseClients]) {
-        const cards = groupCards(store.state, client.groupId);
+        const identity = currentIdentity(store.state, client.tokenHash);
+        const cards = groupCards(store.state, client.groupId, identity?.user);
         const snapshot = JSON.stringify(cards);
         if (snapshot !== client.snapshot && writeSse(client,
           `event: cards\ndata: ${JSON.stringify({ groupId: client.groupId, cards })}\n\n`)) {
@@ -992,6 +1042,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const user = {
                 id: randomUUID(),
                 groupId: group.id,
+                memberships: [group.id],
                 name: input.displayName,
                 normalizedName,
                 salt: credentials.salt,
@@ -1042,14 +1093,16 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                     throw new HttpError(401, 'MFA_CHALLENGE_INVALID', '动态码验证已过期，请重新输入密码');
                   }
                   const user = draft.users.find((item) => item.id === challenge.userId);
-                  if (!user || !user.totp) throw new HttpError(401, 'MFA_CHALLENGE_INVALID', '动态码验证已过期，请重新输入密码');
-                  if (!consumeTotpCode(user, input.code)) {
+                  if (!user) throw new HttpError(401, 'MFA_CHALLENGE_INVALID', '登录验证已过期，请重新输入密码');
+                  const groupId = input.groupId || challenge.groupId;
+                  if (!hasGroupAccess(user, groupId)) throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
+                  if (user.totp && (!input.code || !consumeTotpCode(user, input.code))) {
                     challenge.attempts += 1;
                     if (challenge.attempts >= 5) draft.sessions = draft.sessions.filter((session) => session.tokenHash !== tokenHash);
                     return { valid: false };
                   }
                   draft.sessions = draft.sessions.filter((session) => session.tokenHash !== tokenHash);
-                  return { valid: true, ...createSession(draft, user) };
+                  return { valid: true, ...createSession(draft, user, groupId) };
                 });
                 if (!outcome.valid) throw new HttpError(403, 'TOTP_INVALID', '动态码或恢复码错误');
                 clearAuthFailures(req);
@@ -1076,7 +1129,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (matchedIds.length > 1) throw new HttpError(409, 'CONFLICT', '同名用户密码冲突，请联系管理员处理');
               const matchedUserId = matchedIds[0];
               const matchedUser = candidates.find((user) => user.id === matchedUserId);
-              if (matchedUser.totp) {
+              const groups = availableGroups(store.state, matchedUser);
+              if (matchedUser.totp || groups.length > 1) {
                 const preAuthToken = await mutate(context, (draft) => {
                   const user = draft.users.find((item) => item.id === matchedUserId);
                   if (!user || credentialVersion(user) !== credentialVersion(matchedUser)) {
@@ -1086,7 +1140,11 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 });
                 clearAuthFailures(req);
                 securityLog('login', 'mfa_required', req, matchedUserId);
-                sendJson(res, 200, { mfaRequired: true, preAuthToken });
+                sendJson(res, 200, {
+                  ...(matchedUser.totp ? { mfaRequired: true } : { groupSelectionRequired: true }),
+                  preAuthToken,
+                  groups,
+                });
                 return;
               }
               assertConnected(context);
@@ -1211,6 +1269,64 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             return;
           }
 
+          case '/api/profile/group': {
+            req.auditEvent = 'group_switch';
+            if (req.method !== 'PUT') throw methodNotAllowed(['PUT']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'group_switch', 20);
+            const input = await readJson(req, context);
+            if (!isObject(input) || typeof input.groupId !== 'string' || !input.groupId || input.groupId.length > 64) {
+              throw badInput('分组 ID 格式不正确');
+            }
+            await mutate(context, (draft) => {
+              const { user, session } = assertDraftAuth(draft, auth);
+              if (!hasGroupAccess(user, input.groupId)) throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
+              if (!draft.groups.some((group) => group.id === input.groupId)) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              session.groupId = input.groupId;
+              return null;
+            });
+            securityLog('group_switch', 'success', req);
+            sendJson(res, 200, sessionPayload(store.state, auth.user.id, input.groupId));
+            return;
+          }
+
+          case '/api/profile/groups': {
+            req.auditEvent = 'group_join';
+            if (req.method !== 'POST') throw methodNotAllowed(['POST']);
+            const auth = await authenticate(req, store);
+            consumeWrite(req, auth.tokenHash, 'group_join', 10);
+            const input = await readJson(req, context);
+            const inviteCode = isObject(input) ? normalizeInviteCode(input.inviteCode) : '';
+            if (!isValidInviteCode(inviteCode)) throw badInput('邀请码格式不正确');
+            const joinedGroupId = await mutate(context, (draft) => {
+              const { user, session } = assertDraftAuth(draft, auth);
+              const inviter = activeInviteUser(draft, inviteCode);
+              if (!inviter) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
+              const group = draft.groups.find((item) => item.id === inviter.groupId);
+              if (!group) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
+              if (hasGroupAccess(user, group.id)) throw new HttpError(409, 'GROUP_ALREADY_JOINED', '你已经是该分组成员');
+              const now = Date.now();
+              user.memberships = [...new Set([...membershipIds(user), group.id])];
+              session.groupId = group.id;
+              draft.invitations.push({
+                id: randomUUID(),
+                codeHash: sha256(inviteCode),
+                inviterId: inviter.id,
+                inviterName: inviter.name,
+                inviteeId: user.id,
+                inviteeName: user.name,
+                groupId: group.id,
+                usedAt: now,
+              });
+              rotateInvite(inviter, draft.users, draft.invitations, now);
+              capInvitations(draft);
+              return group.id;
+            });
+            securityLog('group_join', 'success', req);
+            sendJson(res, 200, sessionPayload(store.state, auth.user.id, joinedGroupId));
+            return;
+          }
+
           case '/api/profile/totp': {
             req.auditEvent = `totp_${req.method === 'POST' ? 'setup' : req.method === 'PUT' ? 'enable' : 'disable'}`;
             if (!['POST', 'PUT', 'DELETE'].includes(req.method)) throw methodNotAllowed(['POST', 'PUT', 'DELETE']);
@@ -1294,10 +1410,30 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
 
           case '/api/cards': {
             req.auditEvent = req.method === 'POST' ? 'card_create' : 'cards_read';
-            if (req.method !== 'GET' && req.method !== 'POST') throw methodNotAllowed(['GET', 'POST']);
+            if (!['GET', 'POST', 'DELETE'].includes(req.method)) throw methodNotAllowed(['GET', 'POST', 'DELETE']);
             const auth = await authenticate(req, store);
+            if (req.method === 'DELETE') {
+              requireAdmin(auth.user);
+              consumeWrite(req, auth.tokenHash, 'card_delete', 20);
+              const input = await readJson(req, context);
+              if (!isObject(input) || typeof input.cardId !== 'string' || !input.cardId || input.cardId.length > 128) {
+                throw badInput('贺卡 ID 格式不正确');
+              }
+              const cardId = await mutate(context, (draft) => {
+                assertDraftAuth(draft, auth);
+                const card = draft.cards.find((item) => item.id === input.cardId && item.groupId === auth.group.id);
+                if (!card) throw new HttpError(404, 'CARD_NOT_FOUND', '贺卡不存在或已被撤下');
+                draft.cards = draft.cards.filter((item) => item.id !== card.id);
+                draft.idempotency = draft.idempotency.filter((record) => record.card.id !== card.id);
+                return card.id;
+              });
+              securityLog('card_delete', 'success', req);
+              sendJson(res, 200, { deleted: true, cardId });
+              broadcastCardDeletion(auth.group.id, cardId);
+              return;
+            }
             if (req.method === 'GET') {
-              sendJson(res, 200, { cards: groupCards(store.state, auth.group.id) });
+              sendJson(res, 200, { cards: groupCards(store.state, auth.group.id, auth.user) });
               return;
             }
             consumeWrite(req, auth.tokenHash, 'card_create', 30);
@@ -1343,7 +1479,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                     throw new HttpError(409, 'IDEMPOTENCY_CONFLICT', '相同 clientId 不能用于不同的贺卡内容');
                   }
                   if (!existing.requestHash) existing.requestHash = requestHash;
-                  return { card: publicCard(existing.card), created: false };
+                  return { card: publicCard(existing.card, draft, auth.user), created: false };
                 }
               }
               const cardFields = {
@@ -1358,10 +1494,11 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 groupId,
                 createdAt: new Date().toISOString(),
                 ...cardFields,
+                authorAccount: { id: userId, name: auth.user.name },
                 ...(!cardFields.anonymous ? { authorName: input.authorName } : {}),
                 ...(clientId !== undefined ? { userId, clientId } : {}),
               };
-              const card = publicCard(newCard);
+              const card = publicCard(newCard, draft, auth.user);
               draft.cards = capGroupCards([newCard, ...draft.cards], groupId);
               if (clientId !== undefined) {
                 draft.idempotency.push({
@@ -1373,11 +1510,11 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   createdAt: new Date(now).toISOString(),
                 });
               }
-              return { card, created: true };
+              return { card, rawCard: newCard, created: true };
             });
             securityLog('card_create', result.created ? 'created' : 'idempotent_replay', req);
             sendJson(res, result.created ? 201 : 200, { card: result.card });
-            if (result.created) broadcastCard(groupId, result.card);
+            if (result.created) broadcastCard(groupId, result.rawCard);
             return;
           }
 
@@ -1416,7 +1553,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             res.on('close', client.cleanup);
             res.on('error', client.cleanup);
             securityLog('sse_connect', 'success', req);
-            const initialCards = groupCards(store.state, auth.group.id);
+            const initialCards = groupCards(store.state, auth.group.id, auth.user);
             client.snapshot = JSON.stringify(initialCards);
             if (!writeSse(client, 'retry: 2500\n\n') || !writeSse(client,
               `event: ready\ndata: ${JSON.stringify({ groupId: auth.group.id, cards: initialCards })}\n\n`)) return;

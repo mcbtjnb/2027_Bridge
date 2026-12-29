@@ -6,9 +6,10 @@
 
 ## 功能
 
-- 用户名登录：已有成员使用用户名和密码进入，分组由服务端档案决定。
+- 多分组身份：同一用户可加入多个分组，登录时选择分组，个人中心可加入或切换分组。
 - 邀请注册：新用户凭单次邀请码加入邀请人所在分组，注册后返回登录页；普通用户不能创建分组。
-- 个人中心：查看和复制邀请码、修改用户名、验证原密码后修改密码。
+- 个人中心：查看和复制邀请码、修改用户名、修改密码、启用 TOTP。
+- 管理员能力：零点前查看贺卡、撤下贺卡、查看匿名及非匿名贺卡的真实投稿账号。
 - 同组共享：贺卡保存在服务端，所有组员看到相同记录。
 - 实时同步：同组新贺卡通过 SSE 推送，断线后自动重连。
 - 贺卡编辑：收件人、主题、正文、独立署名、匿名选项、五种纸色和三种花纹。
@@ -218,6 +219,20 @@ localStorage 按源隔离。`localhost` 与 `127.0.0.1`、不同端口和不同�
 - 输入原密码、新密码和确认新密码来修改密码。新密码使用上述强度规则；修改成功后轮换当前邀请码，并使包括当前 token 在内的全部旧会话 token 失效：服务端签发新 token，当前设备自动保存并继续使用（保持登录），其他设备退出登录。
 - 在邀请码页输入当前密码并点击“主动轮换邀请码”，可立即作废旧码并生成有效期 30 天的新码。
 
+### 多分组与管理员权限
+
+- 用户的 `groupId` 是默认分组，`memberships` 保存全部分组关系；每个会话通过 `session.groupId` 独立选择当前分组，切换不会影响其他会话，也不会合并不同分组的贺卡。
+- 登录时多分组用户先验证密码，再选择分组；启用 TOTP 的用户还需完成动态码验证。
+- 个人中心“我的分组”可切换当前分组，或使用另一个分组的邀请码加入并切换。加入成功会消耗并轮换邀请码；已是成员时返回 `GROUP_ALREADY_JOINED`，不会消耗邀请码。
+- 管理员由无公网触发器的管理命令授予，默认授予用户 `管理员`：
+
+  ```bash
+  npm run admin:fc -- grant-admin
+  ```
+
+- 管理员登录后可在零点前打开完整贺卡墙，撤下当前分组的贺卡，并查看真实投稿账号。匿名卡对普通成员仍只显示“匿名”，不会暴露真实作者。
+- 新贺卡保存不可变的作者账号快照，即使用户日后被移除，管理员仍可追溯投稿账号。撤卡会同步删除对应幂等记录，并通过 `cardDeleted` SSE 事件及完整快照同步给在线成员。
+
 ### TOTP 双因素验证
 
 个人中心的“动态验证”页支持 Microsoft Authenticator 等标准 TOTP 应用：
@@ -295,9 +310,9 @@ v1 数据迁移到后续版本时，同组成员沿用原 v1 共享密码对应�
 - 每次提交带有独立 `clientId`；同一成员在同一组内重复提交相同键会返回首次记录，避免断线重试产生重复贺卡。
 - 如果动画已完成但网络提交失败，保持内容不变并再次确认即可重试同步。
 - 非匿名卡保存用户独立填写的署名，登录名只作为默认值，不会被强制写入卡面。
-- 开启匿名后隐藏并禁用署名输入，取消匿名会恢复此前内容；匿名卡的公开记录不包含作者身份。
+- 开启匿名后隐藏并禁用署名输入，取消匿名会恢复此前内容；匿名卡对普通成员不包含作者身份，管理员可查看真实投稿账号。
 - 每组最多保留 200 张，最新在前；三维小屋取前 8 张，完整贺卡墙展示全部。
-- 页面不提供编辑或删除单张贺卡的操作。
+- 普通成员不能编辑或删除贺卡，管理员可撤下当前分组的贺卡。
 - 旧版本保存在 `river-post-cards-v1` 的浏览器本地贺卡不会自动上传到任何分组。
 
 ## 新年开放与场景操作
@@ -336,21 +351,24 @@ Authorization: Bearer <token>
 | 方法与路径 | 功能 | 成功响应 |
 | --- | --- | --- |
 | `POST /api/register` | 使用 `{inviteCode, displayName, password, confirmPassword}` 注册（邀请码须在 30 天有效期内） | `201 {user, group}`，不返回 token |
-| `POST /api/session` | 使用 `{displayName, password}` 登录；启用 TOTP 时改传 `{preAuthToken, code}` 完成第二步 | 完整会话 `{token, user, group, inviteCode, inviteExpiresAt, totpEnabled, cards}`，或 `{mfaRequired:true, preAuthToken}` |
+| `POST /api/session` | 使用 `{displayName, password}` 登录；多分组时传 `{preAuthToken, groupId}` 选组，启用 TOTP 时同时传 `code` | 完整会话 `{token, user, group, groups, isAdmin, inviteCode, inviteExpiresAt, totpEnabled, cards}`，或 `{mfaRequired:true}` / `{groupSelectionRequired:true}` 与 `preAuthToken` |
 | `GET /api/session` | 恢复会话并获取当前邀请码 | `{user, group, inviteCode, inviteExpiresAt, cards}` |
 | `DELETE /api/session` | 注销当前 token | `204` |
 | `PATCH /api/profile` | 使用 `{displayName}` 修改用户名 | 最新会话资料 |
 | `PUT /api/profile/password` | 使用 `{currentPassword, password, confirmPassword}` 改密 | 最新会话资料与轮换后的新 token；全部旧 token 与旧邀请码失效 |
 | `POST /api/profile/invite` | 使用 `{currentPassword}` 主动轮换邀请码 | 最新会话资料与新邀请码 |
+| `PUT /api/profile/group` | 使用 `{groupId}` 切换当前会话分组 | 最新会话资料及该用户的全部分组 |
+| `POST /api/profile/groups` | 使用 `{inviteCode}` 加入新分组并切换过去 | 最新会话资料及该用户的全部分组 |
 | `POST /api/profile/totp` | 使用 `{currentPassword}` 创建临时 TOTP 设置 | `{secret, otpauthUrl}` |
 | `PUT /api/profile/totp` | 使用 `{code}` 启用 TOTP | 新 token、最新会话资料及 8 个一次性恢复码 |
 | `DELETE /api/profile/totp` | 使用 `{currentPassword, code}` 停用 TOTP，code 可为恢复码 | 新 token 与最新会话资料 |
 | `GET /api/cards` | 获取当前分组贺卡 | `{cards}` |
 | `POST /api/cards` | 投递贺卡，支持 `clientId` 幂等 | `201 {card}`；重复键为 `200`，同键异载荷为 `409` |
-| `GET /api/events` | 订阅当前分组 SSE | 含初始快照的 `ready`、单卡增量的 `card` 事件 |
+| `DELETE /api/cards` | 管理员使用 `{cardId}` 撤下当前分组贺卡 | `{deleted:true, cardId}`；非管理员为 `403` |
+| `GET /api/events` | 订阅当前分组 SSE | 含初始快照的 `ready`、单卡增量的 `card`、撤卡 `cardDeleted` 事件 |
 | `GET /api/health` | 存活与就绪检查 | 就绪时 `{ok:true}`；静态产物缺失或近期持久化失败时为 `503` |
 
-SSE 使用带有鉴权头的 `fetch` 流读取。连接建立后服务端发送含贺卡快照的 `ready` 和心跳；新贺卡落盘后发送 `card`，数据只包含新增贺卡。前端断线后每 2.5 秒重试并补取完整快照。
+SSE 使用带有鉴权头的 `fetch` 流读取。连接建立后服务端发送含贺卡快照的 `ready` 和心跳；新贺卡落盘后发送 `card`，撤卡后发送 `cardDeleted`，跨实例同步每 2.5 秒发送一次有变化的完整快照。前端断线后每 2.5 秒重试并补取完整快照，快照替换旧列表以避免复活已撤下的贺卡或混入其他分组。
 
 公开贺卡结构：
 
@@ -363,6 +381,7 @@ SSE 使用带有鉴权头的 `fetch` 流读取。连接建立后服务端发送�
   body,
   anonymous,
   authorName,       // 仅非匿名卡存在
+  authorUser,       // 仅管理员可见：真实投稿账号 {id, name}
   paper: {
     color,
     colorName,
@@ -556,11 +575,12 @@ npm run build
 2. 弱密码、密码不一致、无效邀请码和用户名重名均被拒绝；邀请码成功使用后轮换，重复使用或并发抢用只能成功一次，其他分组邀请码不受影响。
 3. 个人中心能获取最新邀请码；改名经过二次确认并拒绝全站重名，取消不会修改；改密验证原密码、轮换邀请码并使全部旧 token 失效（本机自动换用新 token 保持登录，其他设备退出）。找回信息页显示管理员联系方式和二维码。
 4. 离线 `trace`（不传 `--code`）能查询邀请关系；`password` 子命令能为成员重置独立密码（含 v1 继承共享密码的账号）；改名或移除成员后仍可溯源。
-5. 两个不同浏览器或设备进入同组，一端投递后另一端实时出现相同贺卡和署名；匿名卡不显示作者，其他分组看不到该卡。
+5. 两个不同浏览器或设备进入同组，一端投递后另一端实时出现相同贺卡和署名；匿名卡对普通成员不显示真实作者，其他分组看不到该卡。
 6. 连续确认、网络重试和服务重启不会产生重复或丢失记录；刷新后恢复会话，退出后组内记录保留。
 7. 默认地址按时间锁定；`?new-year-preview=1` 可在本机提前打开贺卡墙并启动烟花，检查桥梁与城市遮挡效果。
 8. 超过 8 张时，三维小屋展示最新 8 张，完整页展示本组全部记录。
 9. 手机竖屏、软键盘和“减少动态效果”开启时，注册、登录、个人中心、编辑、确认和投递仍可完成。
 10. 启用 TOTP 后旧会话失效；密码正确但未提供动态码不会创建正式会话；错误动态码、重放的动态码和已使用恢复码均被拒绝；停用后恢复普通密码登录。
+11. 同一用户使用两个不同邀请码加入两个分组，登录选组和个人中心切换后只显示当前分组贺卡；非管理员撤卡被拒绝，管理员零点前查看并撤卡成功，匿名卡真实作者仅管理员可见。
 
 构建时 Three.js 核心分包可能出现超过 500 kB 的 Vite 提示；这是体积提示，不是构建错误。

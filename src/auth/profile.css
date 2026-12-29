@@ -25,7 +25,7 @@
 
 .auth-profile-tabs {
   display: grid;
-  grid-template-columns: .8fr 1.1fr 1fr .9fr;
+  grid-template-columns: 1fr .8fr 1.1fr 1fr .9fr;
   border-bottom: 1px solid rgb(184 216 227 / 15%);
 }
 .auth-profile-tabs button {
@@ -115,7 +115,7 @@
 .auth-profile-status[data-kind="success"] { color: #a6cabb; }
 
 .auth-profile-form label { display: grid; gap: 7px; margin-bottom: 14px; color: #a9bdc6; font-size: 10px; }
-.auth-profile-form input {
+.auth-profile-form input, .auth-profile-form select {
   width: 100%;
   height: 40px;
   padding: 0 11px;
@@ -128,8 +128,8 @@
   caret-color: #dce9ed;
   transition: border-color 180ms var(--profile-ease), background-color 180ms var(--profile-ease);
 }
-.auth-profile-form input:focus { border-color: rgb(142 183 202 / 70%); background: rgb(153 199 215 / 8%); }
-.auth-profile-form input:disabled { opacity: .5; }
+.auth-profile-form input, .auth-profile-form select:focus { border-color: rgb(142 183 202 / 70%); background: rgb(153 199 215 / 8%); }
+.auth-profile-form input, .auth-profile-form select:disabled { opacity: .5; }
 .auth-profile-rules { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 12px; margin: -2px 0 14px; color: #78919c; font-size: 9px; }
 .auth-profile-rules span { display: flex; align-items: center; gap: 6px; }
 .auth-profile-rules span:not(.auth-profile-suggestion)::before { content: ""; width: 4px; height: 4px; border: 1px solid #6f8b98; }
@@ -151,7 +151,7 @@
   .auth-session-toggle { min-width: 0; }
   .auth-profile-entry { padding-left: 8px; font-size: 9px; }
   .auth-session-menu { width: min(360px, calc(100vw - 24px)); max-height: calc(100dvh - 80px); padding: 22px; }
-  .auth-profile-form input { height: 44px; font-size: 16px; }
+  .auth-profile-form input, .auth-profile-form select { height: 44px; font-size: 16px; }
   .auth-profile-action { min-height: 44px; }
   .auth-invite-code { font-size: 16px; }
 }
@@ -161,5 +161,5 @@
   .auth-profile-tabs button,
   .auth-profile-tabs button::after,
   .auth-profile-action,
-  .auth-profile-form input { transition: none; }
+  .auth-profile-form input, .auth-profile-form select { transition: none; }
 }
