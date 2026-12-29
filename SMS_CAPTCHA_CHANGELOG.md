@@ -10,6 +10,7 @@
   - 赠送模板：注册 `100001`、重置密码 `100003`、绑定新手机号 `100004`、换绑时验证原绑定手机号（`bind_old`）`100002`（`templateParam` 传 `{"code":"##code##","min":"5"}`，由阿里云生成并校验，支持 `CheckSmsVerifyCode` 闭环）。
   - 参数固定：6 位纯数字（`CodeLength: 6`、`CodeType: 1`）、有效期 300 秒、同方案内重发覆盖旧码（`DuplicatePolicy: 1`）、60 秒重发间隔、`ReturnVerifyCode: false`（绝不把验证码返回到业务接口响应里）。
   - **服务商侧用途隔离（`SchemeName`）**：发码与核验均传同一个 `schemeName`（注册 `bridge-register`、找回 `bridge-reset`、新号绑定 `bridge-bind`、原号验证 `bridge-old`），阿里云侧不同方案内的验证码互相隔离，A 用途的码在 B 用途方案下核验不会 PASS，且 B 用途重发不会覆盖 A 用途的码；同时发码/核验传 `outId = challengeId` 便于对账，记录返回的 `bizId` 作为 `providerMessageId`（注意：官方文档未承诺 `outId` 在核验时做强匹配，用途绑定主要由 `SchemeName` + 应用层 challenge 保证）。
+  - **真实阿里云闭环实测已通过（2026-12-30，用生产 `server/sms.js` 直连阿里云，未经过 FC、未改维护模式）**：四个方案+四个模板各发 1 条真实短信全部一次下发成功（同一手机号 10 秒内 4 条均成功，证明不同 `schemeName` 不共享 60 秒频控窗口），返回真实 `bizId` 均被正确解析为 `providerMessageId`。核验结果（9/9 通过）：4 组跨用途核验（`reset`↔`register`、`bind`↔`bind_old`）用 A 方案码去 B 方案核验全部返回 `false`；4 个用途各自用本方案正确码核验全部返回 `true`（且均发生在每个码已有 1–2 次交叉/错码失败之后，证明错码尝试不会作废正确码）；同一码 `PASS` 后立即重验返回 `false`（一次性消费有效）。故意输错码时 `checkSmsCode` 返回 `false`，未误报 503/502。尚未做的是正式开放后的前端 `mode=popup` 弹窗在移动端与桌面端浏览器上的最终 UI 冒烟。
   - 控制台「状态报告接收」两个开关保持关闭，未开启回执推送。
 
 - **阿里云验证码 2.0（按量版）**
