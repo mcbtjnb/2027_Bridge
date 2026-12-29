@@ -401,8 +401,12 @@ export function createCardSession({
     return (await request('/api/admin/groups')).data;
   }
 
-  async function readAdminGroup(groupId) {
-    return (await request(`/api/admin/group?groupId=${encodeURIComponent(groupId)}`)).data;
+  async function readAdminGroup(groupId, params = {}) {
+    const query = new URLSearchParams({ groupId });
+    for (const key of ['cardsOffset', 'auditOffset', 'auditEvent']) {
+      if (params[key]) query.set(key, String(params[key]));
+    }
+    return (await request(`/api/admin/group?${query}`)).data;
   }
 
   async function renameAdminGroup(groupId, name) {

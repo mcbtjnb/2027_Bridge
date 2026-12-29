@@ -15,6 +15,12 @@ const TMP_STALE_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_QUEUE = 64;
 export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const IDEMPOTENCY_TTL_MS = INVITE_TTL_MS;
+export const GROUP_ACTIVE_CARD_MAX = 500;
+export const GROUP_CARD_RETAINED_MAX = 1500;
+export const AUDIT_HOT_MAX = 5000;
+export const IDEMPOTENCY_HOT_MAX = 2000;
+export const USER_CARD_DAILY_LIMIT = 50;
+export const GROUP_CARD_DAILY_LIMIT = 200;
 
 const LEGACY_KDF = Object.freeze({ algorithm: 'scrypt', version: 1, N: 2 ** 14, r: 8, p: 1, maxmem: 32 * 1024 * 1024 });
 const CURRENT_KDF = Object.freeze({ algorithm: 'scrypt', version: 2, N: 2 ** 15, r: 8, p: 3, maxmem: 64 * 1024 * 1024 });
@@ -147,11 +153,37 @@ function pruneDraftSessions(draft) {
 
 function pruneIdempotency(draft) {
   const cutoff = Date.now() - IDEMPOTENCY_TTL_MS;
-  draft.idempotency = draft.idempotency.filter((record) => new Date(record.createdAt).getTime() >= cutoff);
+  draft.idempotency = draft.idempotency.filter((record) => new Date(record.createdAt).getTime() >= cutoff).slice(-IDEMPOTENCY_HOT_MAX);
 }
 
 function sortCards(cards) {
   cards.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+function pruneHotCollections(state) {
+  const evictedAudit = state.auditLog.length > AUDIT_HOT_MAX ? state.auditLog.splice(0, state.auditLog.length - AUDIT_HOT_MAX) : [];
+  sortCards(state.cards);
+  const groupCounts = new Map();
+  for (const card of state.cards) groupCounts.set(card.groupId, (groupCounts.get(card.groupId) || 0) + 1);
+  const withdrawnByGroup = new Map();
+  for (let i = state.cards.length - 1; i >= 0; i -= 1) {
+    const card = state.cards[i];
+    if (!card.deletedAt) continue;
+    if (!withdrawnByGroup.has(card.groupId)) withdrawnByGroup.set(card.groupId, []);
+    withdrawnByGroup.get(card.groupId).push(card);
+  }
+  const evictedIds = new Set();
+  for (const [groupId, withdrawn] of withdrawnByGroup) {
+    let excess = (groupCounts.get(groupId) || 0) - GROUP_CARD_RETAINED_MAX;
+    for (const card of withdrawn) {
+      if (excess <= 0) break;
+      evictedIds.add(card.id);
+      excess -= 1;
+    }
+  }
+  const evictedCards = evictedIds.size ? state.cards.filter((card) => evictedIds.has(card.id)) : [];
+  if (evictedIds.size) state.cards = state.cards.filter((card) => !evictedIds.has(card.id));
+  return { evictedCards, evictedAudit };
 }
 
 function checkCollections(data) {
@@ -719,6 +751,7 @@ function completeRuntimeState(draft, previous) {
     });
     keys.add(key);
   }
+  return pruneHotCollections(draft);
 }
 
 export class Store {
@@ -1048,6 +1081,7 @@ export class MySqlStore extends Store {
       charset: 'utf8mb4',
     });
     this.backend = 'mysql';
+    this.revision = undefined;
   }
 
   async readState(executor, migrate = true) {
@@ -1073,6 +1107,26 @@ export class MySqlStore extends Store {
           'INSERT IGNORE INTO bridge_state (id, revision, payload) VALUES (1, 0, ?)',
           [JSON.stringify(emptyState())],
         );
+        await this.pool.query(`CREATE TABLE IF NOT EXISTS bridge_card_archive (
+          id VARCHAR(64) NOT NULL PRIMARY KEY,
+          group_id VARCHAR(64) NOT NULL,
+          created_at VARCHAR(32) NOT NULL,
+          payload JSON NOT NULL,
+          KEY idx_group_created (group_id, created_at)
+        ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4`);
+        await this.pool.query(`CREATE TABLE IF NOT EXISTS bridge_audit_archive (
+          id VARCHAR(64) NOT NULL PRIMARY KEY,
+          group_id VARCHAR(64) NULL,
+          at VARCHAR(32) NOT NULL,
+          payload JSON NOT NULL,
+          KEY idx_group_at (group_id, at)
+        ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4`);
+        await this.pool.query(`CREATE TABLE IF NOT EXISTS bridge_rate_windows (
+          bucket_key VARCHAR(190) NOT NULL PRIMARY KEY,
+          window_start BIGINT NOT NULL,
+          hits INT UNSIGNED NOT NULL,
+          KEY idx_window_start (window_start)
+        ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4`);
       }
       this.initialized = true;
       await this.refresh();
@@ -1089,9 +1143,53 @@ export class MySqlStore extends Store {
     if (this.readOnly) {
       const { state } = await this.readState(this.pool, false);
       this.state = state;
+      this.revision = null;
       return;
     }
-    return this.mutate(() => null);
+    const [head] = await this.pool.execute('SELECT revision FROM bridge_state WHERE id = 1');
+    if (head.length !== 1) throw storeError('MySQL 数据快照不存在', 409, 'STORE_NOT_INITIALIZED');
+    const headRevision = Number(head[0].revision);
+    if (this.state && this.revision === headRevision) return;
+    const { state, revision } = await this.readState(this.pool);
+    if (this.revision !== undefined && revision < this.revision) return;
+    this.state = state;
+    this.revision = revision;
+  }
+
+  async rateHit(key, limit, windowMs) {
+    const now = Date.now();
+    const connection = await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [rows] = await connection.execute(
+        'SELECT window_start, hits FROM bridge_rate_windows WHERE bucket_key = ? FOR UPDATE',
+        [key],
+      );
+      let windowStart = now;
+      let hits = 1;
+      if (rows.length && Number(rows[0].window_start) <= now && now - Number(rows[0].window_start) < windowMs) {
+        windowStart = Number(rows[0].window_start);
+        hits = Number(rows[0].hits) + 1;
+      }
+      if (hits > limit) {
+        await connection.rollback();
+        return Math.max(1, Math.ceil((windowStart + windowMs - now) / 1000));
+      }
+      await connection.execute(
+        'INSERT INTO bridge_rate_windows (bucket_key, window_start, hits) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE window_start = VALUES(window_start), hits = VALUES(hits)',
+        [key, windowStart, hits],
+      );
+      await connection.commit();
+      if (Math.random() < 0.01) {
+        await this.pool.query('DELETE FROM bridge_rate_windows WHERE window_start < ?', [now - 3600_000]).catch(() => {});
+      }
+      return 0;
+    } catch (error) {
+      await connection.rollback().catch(() => {});
+      throw storeError(`限流计数存储不可用：${error.message}`, 503, 'STORE_BUSY');
+    } finally {
+      connection.release();
+    }
   }
 
   async runMutation({ fn, signal }) {
@@ -1109,13 +1207,14 @@ export class MySqlStore extends Store {
       pruneIdempotency(draft);
       const result = await fn(draft, signal);
       throwIfAborted(signal);
-      completeRuntimeState(draft, latest);
+      const { evictedCards, evictedAudit } = completeRuntimeState(draft, latest);
       pruneDraftSessions(draft);
       pruneIdempotency(draft);
       validateV4(draft);
       const changed = !isDeepStrictEqual(raw, latest) || !isDeepStrictEqual(draft, latest);
       if (!changed) {
         this.state = latest;
+        this.revision = revision;
         return result;
       }
       await connection.beginTransaction();
@@ -1125,9 +1224,20 @@ export class MySqlStore extends Store {
         [JSON.stringify(draft), revision],
       );
       if (update.affectedRows !== 1) throw storeError('MySQL 数据已被其他实例更新，请重试', 409, 'STORE_STALE');
+      if (evictedCards.length) {
+        await connection.query('INSERT IGNORE INTO bridge_card_archive (id, group_id, created_at, payload) VALUES ?', [
+          evictedCards.map((card) => [card.id, card.groupId, card.createdAt, JSON.stringify(card)]),
+        ]);
+      }
+      if (evictedAudit.length) {
+        await connection.query('INSERT IGNORE INTO bridge_audit_archive (id, group_id, at, payload) VALUES ?', [
+          evictedAudit.map((item) => [item.id, item.groupId || null, item.at, JSON.stringify(item)]),
+        ]);
+      }
       await connection.commit();
       transaction = false;
       this.state = draft;
+      this.revision = revision + 1;
       return result;
     } catch (error) {
       if (transaction) await connection.rollback().catch(() => {});

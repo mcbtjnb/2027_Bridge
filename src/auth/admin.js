@@ -193,6 +193,9 @@ export function createAdminPanel({
   let groups = [];
   let detail = null;
   let selectedGroupId = '';
+  let cardsOffset = 0;
+  let auditOffset = 0;
+  let auditEventFilter = '';
   let loadSeq = 0;
   let actionSeq = 0;
   let actionPending = false;
@@ -258,10 +261,10 @@ export function createAdminPanel({
   function renderGroupSummary() {
     const summary = groups.find((group) => group.id === selectedGroupId);
     if (detail && detail.group && detail.group.id === selectedGroupId) {
-      const members = Array.isArray(detail.members) ? detail.members.length : 0;
+      const members = summary?.memberCount ?? (Array.isArray(detail.members) ? detail.members.length : 0);
       const allCards = Array.isArray(detail.cards) ? detail.cards : [];
-      const currentCards = allCards.filter((card) => !isWithdrawnCard(card)).length;
-      const archivedCards = allCards.length - currentCards;
+      const currentCards = summary?.cardCount ?? allCards.filter((card) => !isWithdrawnCard(card)).length;
+      const archivedCards = summary?.archivedCardCount ?? (allCards.length - currentCards);
       const deleted = isDeletedGroup(detail.group) || isDeletedGroup(summary);
       groupSummary.textContent = deleted
         ? `正在查看：${detail.group.name}（已删除分组 · 当前卡 ${currentCards} 张 · 已撤下 ${archivedCards} 张）`
@@ -409,7 +412,7 @@ export function createAdminPanel({
     form.noValidate = true;
     form.append(
       h('p', 'admin-confirm-title', `重置「${member.name}」的密码`),
-      h('p', 'admin-help', `密码需 8–64 位，包含大写字母、小写字母和数字。${PASSWORD_SUGGESTION}。重置后该成员的动态验证将被停用，其所有登录会话失效。`),
+      h('p', 'admin-help', `密码需 8–64 位，包含大写字母、小写字母和数字。${PASSWORD_SUGGESTION}。重置后该成员的动态验证将被停用，所有登录会话与未完成的短信验证挑战失效；已绑定的手机号保留（如需关闭短信找回请另用「解绑手机」）。`),
     );
     const passwordLabel = h('label', 'admin-label', '新密码');
     const passwordInput = h('input', 'admin-input');
@@ -857,7 +860,18 @@ export function createAdminPanel({
     cardsList.append(
       buildSection('当前贺卡', currentCards, deleted ? '该分组没有未撤下的贺卡。' : '当前没有展示中的贺卡。'),
       buildSection('已撤下贺卡（历史保留）', withdrawnCards, '暂无已撤下的贺卡。'),
+      buildPager(cardsOffset, detail.cardsTotal ?? cards.length, cards.length, (next) => { cardsOffset = next; loadData(); }),
     );
+  }
+
+  function buildPager(offset, total, count, onGo) {
+    const pager = h('div', 'admin-actions');
+    const prev = actionButton('上一页', () => onGo(Math.max(0, offset - 100)));
+    const next = actionButton('下一页', () => onGo(offset + 100));
+    prev.disabled = offset <= 0 || loading;
+    next.disabled = offset + count >= total || loading;
+    pager.append(prev, h('span', 'admin-help', `${total ? `${offset + 1}–${offset + count}` : '0'} / 共 ${total} 条`), next);
+    return pager;
   }
 
   function renderAudit() {
@@ -871,9 +885,22 @@ export function createAdminPanel({
       .filter((entry) => entry && typeof entry === 'object')
       .slice()
       .sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
-    auditDesc.textContent = `「${detail.group.name}」共 ${entries.length} 条操作记录，按时间倒序排列。会话指纹仅显示前 12 位用于核对。`;
+    const auditTotal = detail.auditTotal ?? entries.length;
+    auditDesc.textContent = `「${detail.group.name}」符合筛选的操作记录共 ${auditTotal} 条（服务端分页返回），按时间倒序排列。会话指纹仅显示前 12 位用于核对。`;
+    const filterLabel = h('label', 'admin-label', '按类型筛选');
+    const select = h('select', 'admin-input');
+    for (const [value, label] of [['', '全部类型'], ['card_create', '投递贺卡'], ['card_delete', '撤下贺卡'], ['phone_bind', '绑定/换绑手机号'], ['phone_unbind', '管理员解绑手机号'], ['password_reset_sms', '短信找回重置密码'], ['password_reset', '管理员重置密码'], ['group_create', '创建分组'], ['user_delete', '删除账号']]) {
+      const option = h('option', '', label);
+      option.value = value;
+      select.append(option);
+    }
+    select.value = auditEventFilter;
+    select.disabled = loading;
+    select.addEventListener('change', () => { auditEventFilter = select.value; auditOffset = 0; loadData(); });
+    filterLabel.append(select);
+    auditList.append(filterLabel);
     if (!entries.length) {
-      auditList.append(h('div', 'admin-empty', '本组暂无操作记录。'));
+      auditList.append(h('div', 'admin-empty', '没有符合当前筛选的操作记录。'), buildPager(auditOffset, auditTotal, 0, (next) => { auditOffset = next; loadData(); }));
       return;
     }
     entries.forEach((entry) => {
@@ -901,6 +928,7 @@ export function createAdminPanel({
       item.append(head, meta);
       auditList.append(item);
     });
+    auditList.append(buildPager(auditOffset, auditTotal, entries.length, (next) => { auditOffset = next; loadData(); }));
   }
 
   function renderInvitations() {
@@ -974,6 +1002,8 @@ export function createAdminPanel({
       const nextId = groups.some((group) => group.id === selectedGroupId) ? selectedGroupId : fallbackId;
       if (nextId !== selectedGroupId) {
         selectedGroupId = nextId;
+        cardsOffset = 0;
+        auditOffset = 0;
         rotatedInvite = null;
       }
       renderGroupOptions();
@@ -989,7 +1019,8 @@ export function createAdminPanel({
       detail = null;
       renderAll();
       setStatus(loadStatus, `正在加载「${groupNameOf(selectedGroupId)}」的详情…`);
-      const rawDetail = typeof session?.readAdminGroup === 'function' ? await session.readAdminGroup(selectedGroupId) : null;
+      const rawDetail = typeof session?.readAdminGroup === 'function'
+        ? await session.readAdminGroup(selectedGroupId, { cardsOffset, auditOffset, auditEvent: auditEventFilter }) : null;
       if (!isAlive(seq)) return;
       detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : { group: { id: selectedGroupId, name: selectedGroupId }, members: [], cards: [], invitations: [], audit: [] };
       loading = false;
@@ -1007,6 +1038,8 @@ export function createAdminPanel({
 
   function switchGroup(groupId) {
     selectedGroupId = groupId;
+    cardsOffset = 0;
+    auditOffset = 0;
     loadSeq += 1;
     rotatedInvite = null;
     detail = null;

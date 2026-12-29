@@ -375,11 +375,12 @@ Authorization: Bearer <token>
 | `PUT /api/profile/totp` | 使用 `{code}` 启用 TOTP | 新 token、最新会话资料及 8 个一次性恢复码 |
 | `DELETE /api/profile/totp` | 使用 `{currentPassword, code}` 停用 TOTP，code 可为恢复码 | 新 token 与最新会话资料 |
 | `GET /api/cards` | 获取当前分组贺卡 | `{cards}` |
-| `POST /api/cards` | 使用 `expectedGroupId` 声明页面当前分组并投递，支持 `clientId` 幂等 | `201 {card,groupId}`；重复键为 `200`，同键异载荷为 `409`，分组漂移为 `409 GROUP_CONTEXT_CHANGED` |
+| `POST /api/cards` | 使用 `expectedGroupId` 声明页面当前分组并投递，支持 `clientId` 幂等；另限制个人每日 50 张、单组每日 200 张、单组活跃卡最多 500 张 | `201 {card,groupId}`；重复键为 `200`，同键异载荷为 `409`，分组漂移为 `409 GROUP_CONTEXT_CHANGED`，超配额 `429 CARD_QUOTA_EXCEEDED`/`CARD_STORAGE_QUOTA` |
 | `GET /api/admin/groups` | 管理员列出有效组与墓碑组及成员、贺卡数量 | `{groups,deletedGroups}` |
 | `PATCH /api/admin/groups` | 使用 `{groupId,name}` 修改分组名称 | `{renamed:true,group}` |
 | `DELETE /api/admin/groups` | 使用 `{groupId,confirmName}` 软删除分组并保留墓碑历史 | `{deleted:true,groupId}`；唯一有效分组及仍有单组成员时拒绝 |
-| `GET /api/admin/group?groupId=...` | 读取指定有效组或墓碑组的成员（含 `phoneMasked`、`phoneBoundAt` 脱敏手机信息）、全部贺卡、邀请历史和操作审计 | `{group,members,cards,invitations,audit}` |
+| `GET /api/admin/group?groupId=...` | 读取指定有效组或墓碑组的成员（含 `phoneMasked`、`phoneBoundAt` 脱敏手机信息）、贺卡分页、邀请历史和审计分页；可选 `cardsOffset`/`cardsLimit`、`auditOffset`/`auditLimit`、`auditEvent` 参数（limit 默认 100、最大 500） | `{group,members,cards,cardsTotal,invitations,audit,auditTotal}` |
+| `GET /api/admin/archive?groupId=...` | 管理员分页查询 MySQL 独立归档表中的历史溢出记录；参数 `type=cards|audit`（默认 audit）、`limit`（默认 50、最大 100）、`cursor`（上一页返回的 `nextCursor`） | `{items,nextCursor}`；不走 JSON 快照全局锁 |
 | `DELETE /api/admin/members` | 使用 `{userId,groupId}` 将成员移出分组 | `{removed:true}`；不能移除唯一分组 |
 | `PUT /api/admin/users/password` | 使用 `{userId,password,confirmPassword}` 重置成员密码 | `{reset:true}`；清除其会话与 TOTP |
 | `DELETE /api/admin/users/phone` | 管理员使用 `{userId,confirmName}` 清除成员手机号绑定（用于号码丢失、号码回收或被恶意换绑后的恢复） | `{removed:true}`（未绑定则 `{removed:false}`）；作废相关未完成短信挑战并写 `phone_unbind` 审计 |
@@ -451,7 +452,7 @@ Node 服务本身只提供 HTTP，默认绑定 `127.0.0.1`。公网部署的安�
 1. **TLS 与网络隔离**：HTTPS 证书、TLS 版本和加密套件由反向代理（nginx、Caddy 等）终止；Node 只监听 `127.0.0.1`（或仅限受信回源的内网地址）。防火墙/安全组必须阻断外部对源站端口的直接连接，防止绕过代理上的限流、TLS 与访问控制（S-09/S-08 的残余风险主要靠入口隔离与边缘限流控制）。
 2. **同源转发与路径语义**：代理把静态请求与 `/api` 转发到同一个 Node 服务（同源，无跨域 CORS）。转发路径应与后端路由语义一致：避免对 `/api` 做会改变匹配规则的二次解码/改写；若代理只做字面 `/api/` 限流，应同时拒绝或规范化编码分隔符等异常 API 路径，防止绕过代理层限流规则。只有部署在受信 HTTPS 反向代理后时才设置 `TRUST_PROXY=1`：此时 `clientIp()` 取 `X-Forwarded-For` 中**最右一个合法 IP**（阿里云 FC 网关实测会把真实访客 IP 追加在 XFF 最右，客户端自填的左侧 XFF 或 `X-Real-IP` 不会被采信），且 TCP 层的单 `remoteAddress` 连接数上限不再按网关 IP 误限全站；同时应用接受代理传入的 `X-Forwarded-Proto`。默认及源站直连时必须保持未设置，应用会忽略客户端伪造的转发头。
 3. **SSE 长连接**：`/api/events` 是长连接。代理需关闭响应缓冲、放宽读取超时并转发心跳（服务端每 20 秒发送一次心跳）。应用响应已带 `X-Accel-Buffering: no` 和 `Cache-Control: no-cache, no-transform`。
-4. **安全响应头分工**：应用已为 API、SSE 和静态响应设置 CSP、`frame-ancestors`/`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、COOP/CORP 与 `X-Content-Type-Options: nosniff`，API 另设 `Cache-Control: no-store`。反代可以统一复核这些头，避免重复设置造成继承或覆盖差异。
+4. **安全响应头分工**：应用已为 Node 提供的 API、SSE 和静态响应设置 CSP、`frame-ancestors`/`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`、COOP/CORP 与 `X-Content-Type-Options: nosniff`，API 另设 `Cache-Control: no-store`。**注意**：GitHub Pages 不会下发自定义 HTTP `X-Frame-Options` 或 CSP 响应头，也不支持 `<meta>` 中的 `frame-ancestors`；因此 Pages 托管的前端通过首行引入的 `src/auth/frameGuard.js` 在被 iframe 嵌入时替换警告页并终止后续脚本执行（防点击劫持缓解），仓库同时附带 `public/_headers` 供支持 `_headers` 的 CDN/Pages 自动下发 `X-Frame-Options: DENY` 与 `frame-ancestors 'none'`。正式上线如需 HTTP 级 `frame-ancestors` 硬防护，建议把 Pages 前端放到支持自定义响应头的 CDN/Pages（并接自定义域名）。反代可以统一复核这些头，避免重复设置造成继承或覆盖差异。
 5. **HSTS 边界**：`Strict-Transport-Security` 由 HTTPS 反代下发，浏览器会忽略 HTTP 响应中的 HSTS，IP 字面量地址（如 `127.0.0.1` 或服务器公网 IP）也不适用 HSTS 升级。必须在 HTTPS 证书、跳转和子域名全部验证无误后再启用 HSTS（`max-age` 逐步调大，谨慎加 `includeSubDomains`），不要在仅 HTTP 的内网环境依赖 HSTS。
 
 nginx HTTPS 反向代理参考片段：

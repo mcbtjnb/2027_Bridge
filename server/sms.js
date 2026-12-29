@@ -105,7 +105,7 @@ export function isValidSmsLogEntry(item) {
     (item.kind === undefined || item.kind === 'suffix' || item.kind === 'code') &&
     isOptHash(item.phoneHash) && isOptHash(item.ipHash) && isOptHash(item.nameHash) && isOptHash(item.sessionHash) &&
     isOptString(item.id, 64) && isOptString(item.challengeId, 64) &&
-    isOptString(item.providerMessageId, 128) && isOptString(item.userId, 128));
+    isOptString(item.providerMessageId, 128) && isOptString(item.userId, 128) && isOptString(item.inviterId, 64));
 }
 
 export function isValidSmsChallenge(item) {
@@ -161,24 +161,43 @@ export function recordPhoneChange(user, { phone, action, actorUserId, ip, challe
   return { oldPhoneMasked, newPhoneMasked: nextMasked };
 }
 
-function cstDayStart(now = Date.now()) {
+export function smsDayStart(now = Date.now()) {
   const cst = new Date(now + 8 * 60 * 60 * 1000);
   return Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()) - 8 * 60 * 60 * 1000;
 }
 
-export function dailySmsLimit() {
-  const value = Number(process.env.SMS_DAILY_LIMIT || 200);
-  return Number.isInteger(value) && value >= 1 && value <= 5000 ? value : 200;
+function envInt(name, fallback, min, max) {
+  const value = Number(process.env[name] || fallback);
+  return Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
 
-export function checkSmsSendRate(state, { phoneHash, ipHash }) {
+export function dailySmsLimit() {
+  return envInt('SMS_DAILY_LIMIT', 200, 1, 5000);
+}
+
+export function dailyNonResetLimit() {
+  return Math.min(dailySmsLimit(), envInt('SMS_DAILY_NON_RESET_LIMIT', 80, 1, 5000));
+}
+
+export function checkSmsSendRate(state, { phoneHash, ipHash, purpose, inviterId, userId }) {
   const now = Date.now();
   const log = Array.isArray(state.smsLog) ? state.smsLog : [];
   const sends = log.filter((item) => item.type === 'send');
-  const dayStart = cstDayStart(now);
-  const dailyCount = sends.filter((item) => item.t >= dayStart).length;
-  if (dailyCount >= dailySmsLimit()) {
+  const dayStart = smsDayStart(now);
+  const todaySends = sends.filter((item) => item.t >= dayStart);
+  if (todaySends.length >= dailySmsLimit()) {
     return { status: 429, code: 'SMS_DAILY_CAP', message: '今日短信发送额度已用完，请优先联系管理员 QQ 3550558896 处理，或明天再试。' };
+  }
+  if (purpose !== 'reset' && todaySends.filter((item) => item.purpose !== 'reset').length >= dailyNonResetLimit()) {
+    return { status: 429, code: 'SMS_DAILY_POOL', message: '今日注册/绑定短信额度已用完（已为密码找回预留额度），请明天再试或联系管理员 QQ 3550558896。' };
+  }
+  if (purpose === 'register' && inviterId &&
+      todaySends.filter((item) => item.purpose === 'register' && item.inviterId === inviterId).length >= envInt('SMS_DAILY_INVITER_LIMIT', 10, 1, 500)) {
+    return { status: 429, code: 'SMS_INVITER_LIMIT', message: '该邀请码今日已关联较多注册短信发送，请明天再试或联系管理员确认。' };
+  }
+  if ((purpose === 'bind' || purpose === 'bind_old') && userId &&
+      todaySends.filter((item) => (item.purpose === 'bind' || item.purpose === 'bind_old') && item.userId === userId).length >= envInt('SMS_DAILY_USER_BIND_LIMIT', 10, 1, 500)) {
+    return { status: 429, code: 'SMS_USER_DAILY_LIMIT', message: '该账号今日发送绑定验证码次数较多，请明天再试。' };
   }
   const phoneSends = sends.filter((item) => item.phoneHash === phoneHash);
   const lastPhoneSend = phoneSends.reduce((max, item) => Math.max(max, item.t), 0);

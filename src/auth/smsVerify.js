@@ -24,7 +24,10 @@ export function createSmsFlow({ getConfig, sendSms } = {}) {
   let config = null;
   let configPromise = null;
   let instance = null;
+  let instancePromise = null;
+  let instanceCreatedAt = 0;
   let activeCycle = null;
+  let starting = false;
   let destroyed = false;
 
   const host = document.createElement('div');
@@ -32,44 +35,72 @@ export function createSmsFlow({ getConfig, sendSms } = {}) {
   host.innerHTML = '<div id="aliyun-captcha-element"></div><button id="aliyun-captcha-trigger" type="button" style="width:0;height:0;padding:0;border:0;opacity:0;" tabindex="-1" aria-hidden="true"></button>';
   document.body.append(host);
 
+  function remountLater() {
+    setTimeout(() => { if (!destroyed && !instancePromise) mountInstance(); }, 0);
+  }
+
   function mountInstance() {
-    if (destroyed || !config?.captcha?.sceneId) return;
+    if (destroyed || !config?.captcha?.sceneId) return Promise.reject(new Error('人机验证未就绪'));
     if (instance) {
       try { instance.destroyCaptcha?.(); } catch {}
       instance = null;
     }
-    window.initAliyunCaptcha({
-      SceneId: config.captcha.sceneId,
-      mode: 'popup',
-      element: '#aliyun-captcha-element',
-      button: '#aliyun-captcha-trigger',
-      language: 'cn',
-      slideStyle: { width: 360, height: 40 },
-      getInstance: (ins) => { if (!destroyed) instance = ins; },
-      success: (captchaVerifyParam) => {
-        const cycle = activeCycle;
-        if (!cycle) return;
-        activeCycle = null;
-        cycle.resolve(captchaVerifyParam);
-        setTimeout(() => mountInstance(), 0);
-      },
-      fail: () => {},
-      onClose: (reason) => {
-        if (reason === 'userDismiss' && activeCycle) {
-          const cycle = activeCycle;
-          activeCycle = null;
-          cycle.reject(new Error('你已取消人机验证。'));
-          setTimeout(() => mountInstance(), 0);
-        }
-      },
-      onError: (info) => {
-        const cycle = activeCycle;
-        if (!cycle) return;
-        activeCycle = null;
-        cycle.reject(new Error('人机验证服务连接异常，请稍后重试。'));
-        setTimeout(() => mountInstance(), 0);
-      },
+    instanceCreatedAt = 0;
+    instancePromise = new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => { settled = true; reject(new Error('人机验证组件初始化超时，请重试。')); }, 15_000);
+      const failInit = (error) => { if (settled) return; settled = true; clearTimeout(timer); reject(error); };
+      try {
+        window.initAliyunCaptcha({
+          SceneId: config.captcha.sceneId,
+          mode: 'popup',
+          element: '#aliyun-captcha-element',
+          button: '#aliyun-captcha-trigger',
+          language: 'cn',
+          slideStyle: { width: 360, height: 40 },
+          getInstance: (ins) => {
+            if (destroyed || !ins) { failInit(new Error('人机验证组件未正确初始化。')); return; }
+            settled = true;
+            instance = ins;
+            instanceCreatedAt = Date.now();
+            clearTimeout(timer);
+            resolve(ins);
+          },
+          success: (captchaVerifyParam) => {
+            const cycle = activeCycle;
+            if (!cycle) return;
+            activeCycle = null;
+            instancePromise = null;
+            cycle.resolve(captchaVerifyParam);
+            remountLater();
+          },
+          fail: () => {},
+          onClose: (reason) => {
+            if (reason === 'userDismiss' && activeCycle) {
+              const cycle = activeCycle;
+              activeCycle = null;
+              instancePromise = null;
+              cycle.reject(new Error('你已取消人机验证。'));
+              remountLater();
+            }
+          },
+          onError: () => {
+            failInit(new Error('人机验证服务连接异常，请稍后重试。'));
+            if (activeCycle) {
+              const cycle = activeCycle;
+              activeCycle = null;
+              instancePromise = null;
+              cycle.reject(new Error('人机验证服务连接异常，请稍后重试。'));
+              remountLater();
+            }
+          },
+        });
+      } catch {
+        failInit(new Error('无法初始化人机验证组件，请刷新页面后重试。'));
+      }
     });
+    instancePromise.catch(() => {});
+    return instancePromise;
   }
 
   function ensureReady() {
@@ -81,7 +112,6 @@ export function createSmsFlow({ getConfig, sendSms } = {}) {
         }
         return loadCaptchaScript(value.captcha.prefix).then(() => {
           if (!window.initAliyunCaptcha) throw new Error('人机验证组件未正确加载，请刷新页面重试。');
-          mountInstance();
         });
       }).catch((error) => {
         configPromise = null;
@@ -92,16 +122,30 @@ export function createSmsFlow({ getConfig, sendSms } = {}) {
   }
 
   return {
-    preload() { ensureReady().catch(() => {}); },
     async send(payload) {
-      if (activeCycle) throw new Error('人机验证正在进行中，请稍候。');
-      await ensureReady();
-      if (!instance) mountInstance();
+      if (activeCycle || starting) throw new Error('人机验证正在进行中，请稍候。');
+      starting = true;
+      try {
+        await ensureReady();
+        if (!instancePromise) mountInstance();
+        try {
+          await instancePromise;
+        } catch (error) {
+          instancePromise = null;
+          throw error;
+        }
+        const wait = 2100 - (Date.now() - instanceCreatedAt);
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      } finally {
+        starting = false;
+      }
+      if (destroyed || activeCycle) throw new Error('页面状态已变化或验证已取消，请重试。');
       const captchaVerifyParam = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           if (!activeCycle) return;
           activeCycle = null;
-          mountInstance();
+          instancePromise = null;
+          remountLater();
           reject(new Error('人机验证超时，请重新点击获取验证码。'));
         }, 90_000);
         activeCycle = {
@@ -128,6 +172,7 @@ export function createSmsFlow({ getConfig, sendSms } = {}) {
       }
       try { instance?.destroyCaptcha?.(); } catch {}
       instance = null;
+      instancePromise = null;
       host.remove();
     },
   };

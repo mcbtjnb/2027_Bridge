@@ -23,6 +23,9 @@ import {
   isValidInviteCode,
   formatInviteCode,
   generateInviteCode,
+  GROUP_ACTIVE_CARD_MAX,
+  USER_CARD_DAILY_LIMIT,
+  GROUP_CARD_DAILY_LIMIT,
 } from './server/store.js';
 import { createTotpPending, createTotpRecord, consumeTotpCode, validTotpCodeFormat } from './server/totp.js';
 import {
@@ -30,6 +33,7 @@ import {
   hashPhone, hashIp, decryptPhone, samePhoneHash,
   checkSmsSendRate, suffixCheckLocked, consumeSmsGuard, isValidSmsCode, isValidPhoneSuffix, checkPhoneSuffix,
   recordPhoneChange, SMS_RESEND_INTERVAL_SECONDS, SMS_VALID_MINUTES, SMS_CHECK_MAX_ATTEMPTS,
+  dailySmsLimit, dailyNonResetLimit, smsDayStart,
 } from './server/sms.js';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1252,6 +1256,19 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
           }
           return;
         }
+        if (pathname === '/api/health') {
+          if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+          consumeIp(req, 'health', 120);
+          const health = await readiness();
+          sendJson(res, health.ready ? 200 : 503, { ok: health.ready, ...health });
+          return;
+        }
+        if (pathname === '/api/auth-config') {
+          if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+          consumeIp(req, 'auth_config', 30);
+          sendJson(res, 200, smsFeatureStatus());
+          return;
+        }
         await store.refresh?.();
         let adminAuth = null;
         if (pathname === '/api/admin' || pathname.startsWith('/api/admin/')) {
@@ -1260,20 +1277,6 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
           requireAdmin(adminAuth.user);
         }
         switch (pathname) {
-          case '/api/health': {
-            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
-            const health = await readiness();
-            sendJson(res, health.ready ? 200 : 503, { ok: health.ready, ...health });
-            return;
-          }
-
-          case '/api/auth-config': {
-            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
-            consumeIp(req, 'auth_config', 30);
-            sendJson(res, 200, smsFeatureStatus());
-            return;
-          }
-
           case '/api/sms/send': {
             req.auditEvent = 'sms_send';
             if (req.method !== 'POST') throw methodNotAllowed(['POST']);
@@ -1329,7 +1332,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   });
                   return failHttp(403, 'RESET_SEND_UNAVAILABLE', '无法向该账号发送验证码，请核对用户名与手机号后四位，或联系管理员 QQ 3550558896 找回');
                 }
-                const rateError = checkSmsSendRate(draft, { phoneHash: targetUser.phoneHash, ipHash });
+                const rateError = checkSmsSendRate(draft, { phoneHash: targetUser.phoneHash, ipHash, purpose: 'reset' });
                 if (rateError) return failHttp(rateError.status, rateError.code, rateError.message);
                 phone = candidatePhone;
               } else if (purpose === 'bind_old') {
@@ -1341,7 +1344,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 if (purpose === 'bind') targetUser = assertDraftAuth(draft, auth).user;
                 phone = normalizePhone(input.phone);
               }
-              if (purpose === 'register' && !activeInviteUser(draft, inviteCode)) {
+              const invite = purpose === 'register' ? activeInviteUser(draft, inviteCode) : null;
+              if (purpose === 'register' && !invite) {
                 return failHttp(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
               }
               const phoneHash = hashPhone(phone);
@@ -1349,14 +1353,15 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   draft.users.some((item) => item.phoneHash && samePhoneHash(item.phoneHash, phoneHash))) {
                 return failHttp(409, 'PHONE_ALREADY_BOUND', purpose === 'bind' ? '该手机号已绑定当前账号或其他账号' : '该手机号已绑定其他账号');
               }
+              const challengeUserId = purpose === 'register' ? undefined : targetUser.id;
+              const inviterId = invite?.user.id;
               if (purpose !== 'reset') {
-                const rateError = checkSmsSendRate(draft, { phoneHash, ipHash });
+                const rateError = checkSmsSendRate(draft, { phoneHash, ipHash, purpose, userId: challengeUserId, inviterId });
                 if (rateError) return failHttp(rateError.status, rateError.code, rateError.message);
               }
               const now = Date.now();
               const challengeId = randomUUID();
               const logId = randomUUID();
-              const challengeUserId = purpose === 'register' ? undefined : targetUser.id;
               const challengeSessionHash = auth && purpose !== 'reset' ? auth.tokenHash : undefined;
               if (!Array.isArray(draft.smsChallenges)) draft.smsChallenges = [];
               invalidateChallenges(draft, (item) => item.purpose === purpose && samePhoneHash(item.phoneHash, phoneHash));
@@ -1371,9 +1376,16 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               draft.smsLog.push({
                 id: logId, t: now, type: 'send', purpose, phoneHash, ipHash, challengeId,
                 ...(challengeUserId ? { userId: challengeUserId } : {}),
+                ...(inviterId ? { inviterId } : {}),
                 ...(challengeSessionHash ? { sessionHash: challengeSessionHash } : {}),
               });
-              return { challengeId, logId, phone, maskedPhone: maskPhone(phone), userId: challengeUserId, purpose };
+              const dayStart = smsDayStart(now);
+              const todaySends = draft.smsLog.filter((item) => item.type === 'send' && item.t >= dayStart);
+              return {
+                challengeId, logId, phone, maskedPhone: maskPhone(phone), userId: challengeUserId, purpose,
+                dailyCount: todaySends.length,
+                nonResetCount: purpose === 'reset' ? 0 : todaySends.filter((item) => item.purpose !== 'reset').length,
+              };
             });
             if (reserved.fail) throw reserved.fail;
             let sent;
@@ -1390,6 +1402,12 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             securityLog('sms_send', 'success', req, reserved.userId, {
               purpose, challengeId: reserved.challengeId, ...(sent.messageId ? { providerMessageId: sent.messageId } : {}),
             });
+            if (reserved.dailyCount === Math.ceil(dailySmsLimit() * 0.8)) {
+              securityLog('sms_budget', 'daily_limit_80_percent', req, reserved.userId, { dailyCount: reserved.dailyCount, dailyLimit: dailySmsLimit() });
+            }
+            if (reserved.nonResetCount === Math.ceil(dailyNonResetLimit() * 0.8)) {
+              securityLog('sms_budget', 'non_reset_pool_80_percent', req, reserved.userId, { nonResetCount: reserved.nonResetCount, poolLimit: dailyNonResetLimit() });
+            }
             if (sent.messageId) {
               try {
                 await mutate(context, (draft) => {
@@ -1596,6 +1614,12 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const scopedKey = nameKey(req, input.displayName, 'login');
               authLimiter.consume(scopedKey, 8, 60_000);
               req.authRateKeys = [ipKey(req, 'login'), scopedKey];
+              if (typeof store.rateHit === 'function') {
+                const ipWait = await store.rateHit(ipKey(req, 'login'), 30, 60_000);
+                if (ipWait) throw rateLimited(ipWait * 1000);
+                const nameWait = await store.rateHit(scopedKey, 8, 60_000);
+                if (nameWait) throw rateLimited(nameWait * 1000);
+              }
               const candidates = store.state.users.filter((user) => user.normalizedName === normalizedName);
               const matchedIds = [];
               if (candidates.length === 0) {
@@ -1942,10 +1966,24 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             req.auditEvent = 'admin_group_read';
             if (req.method !== 'GET') throw methodNotAllowed(['GET']);
             const query = new URL(req.url, 'http://localhost').searchParams;
-            if ([...query.keys()].some((key) => key !== 'groupId') || query.getAll('groupId').length !== 1) {
-              throw badInput('请求必须包含且仅包含一个 groupId 参数');
+            const allowedKeys = ['groupId', 'cardsOffset', 'cardsLimit', 'auditOffset', 'auditLimit', 'auditEvent'];
+            if ([...query.keys()].some((key) => !allowedKeys.includes(key) || query.getAll(key).length !== 1) || query.getAll('groupId').length !== 1) {
+              throw badInput('查询参数不正确');
             }
+            const pageNumber = (key, fallback, min, max) => {
+              if (!query.has(key)) return fallback;
+              const raw = query.get(key);
+              const value = Number(raw);
+              if (!Number.isInteger(value) || value < min || value > max) throw badInput(`${key} 参数范围不正确`);
+              return value;
+            };
             const groupId = validateId(query.get('groupId'), '分组 ID');
+            const cardsOffset = pageNumber('cardsOffset', 0, 0, 100_000);
+            const cardsLimit = pageNumber('cardsLimit', 100, 1, 500);
+            const auditOffset = pageNumber('auditOffset', 0, 0, 100_000);
+            const auditLimit = pageNumber('auditLimit', 100, 1, 500);
+            const auditEvent = query.get('auditEvent') || '';
+            if (auditEvent && (auditEvent.length > 64 || !/^[a-z_]+$/.test(auditEvent))) throw badInput('auditEvent 参数格式不正确');
             const group = store.state.groups.find((item) => item.id === groupId);
             if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
             const members = store.state.users.filter((user) => hasGroupAccess(user, groupId)).map((user) => ({
@@ -1959,9 +1997,14 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               defaultGroupId: user.groupId,
               membershipCount: membershipIds(user).length,
             }));
-            const cards = store.state.cards.filter((card) => card.groupId === groupId)
-              .map((card) => adminCard(card, store.state));
+            const groupCardsAll = store.state.cards.filter((card) => card.groupId === groupId)
+              .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+            const cards = groupCardsAll.slice(cardsOffset, cardsOffset + cardsLimit).map((card) => adminCard(card, store.state));
+            const groupAuditAll = (store.state.auditLog || []).filter((record) =>
+              record.groupId === groupId && (!auditEvent || record.event === auditEvent)).slice().reverse();
+            const audit = groupAuditAll.slice(auditOffset, auditOffset + auditLimit);
             const invitations = store.state.invitations.filter((invitation) => invitation.groupId === groupId)
+              .slice(-500)
               .map((invitation) => ({
                 id: invitation.id,
                 inviterName: invitation.inviterName,
@@ -1981,9 +2024,51 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               },
               members,
               cards,
+              cardsTotal: groupCardsAll.length,
               invitations,
-              audit: (store.state.auditLog || []).filter((record) => record.groupId === groupId),
+              audit,
+              auditTotal: groupAuditAll.length,
             });
+            return;
+          }
+
+          case '/api/admin/archive': {
+            req.auditEvent = 'admin_archive_read';
+            if (req.method !== 'GET') throw methodNotAllowed(['GET']);
+            if (!store.pool) throw new HttpError(503, 'ARCHIVE_UNAVAILABLE', '当前存储模式未启用独立归档表');
+            const query = new URL(req.url, 'http://localhost').searchParams;
+            if ([...query.keys()].some((key) => !['groupId', 'type', 'cursor', 'limit'].includes(key) || query.getAll(key).length !== 1) || query.getAll('groupId').length !== 1) {
+              throw badInput('查询参数不正确');
+            }
+            const groupId = validateId(query.get('groupId'), '分组 ID');
+            const type = query.get('type') || 'audit';
+            if (type !== 'cards' && type !== 'audit') throw badInput('type 只能是 cards 或 audit');
+            const limitRaw = query.has('limit') ? Number(query.get('limit')) : 50;
+            if (!Number.isInteger(limitRaw) || limitRaw < 1 || limitRaw > 100) throw badInput('limit 须在 1–100 之间');
+            const cursor = query.get('cursor') || '';
+            let cursorTs = '';
+            let cursorId = '';
+            if (cursor) {
+              const sep = cursor.lastIndexOf('|');
+              if (sep <= 0 || cursor.length > 120) throw badInput('cursor 格式不正确');
+              cursorTs = cursor.slice(0, sep);
+              cursorId = cursor.slice(sep + 1);
+            }
+            const table = type === 'cards' ? 'bridge_card_archive' : 'bridge_audit_archive';
+            const col = type === 'cards' ? 'created_at' : 'at';
+            const params = cursor ? [groupId, cursorTs, cursorTs, cursorId] : [groupId];
+            const where = cursor ? `WHERE group_id = ? AND (${col} < ? OR (${col} = ? AND id < ?))` : 'WHERE group_id = ?';
+            const [rows] = await store.pool.execute(
+              `SELECT id, ${col} AS sortKey, payload FROM ${table} ${where} ORDER BY ${col} DESC, id DESC LIMIT ${limitRaw}`,
+              params,
+            );
+            const items = rows.map((row) => {
+              const payload = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload;
+              return type === 'cards' ? adminCard(payload, store.state) : payload;
+            });
+            const last = rows[rows.length - 1];
+            securityLog('admin_archive_read', 'success', req);
+            sendJson(res, 200, { items, nextCursor: rows.length === limitRaw && last ? `${last.sortKey}|${last.id}` : null });
             return;
           }
 
@@ -2003,7 +2088,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 ? record.actorUserId === value || record.targetUserId === value
                 : record[key] === value);
             }
-            sendJson(res, 200, { audit });
+            sendJson(res, 200, { audit: audit.slice(-500) });
             return;
           }
 
@@ -2040,6 +2125,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 target.groupInvites = (target.groupInvites || []).filter((invite) => invite.groupId !== groupId);
               }
               draft.sessions = draft.sessions.filter((session) => session.userId !== userId || session.groupId !== groupId);
+              invalidateChallenges(draft, (item) => item.userId === userId);
               appendAudit(draft, 'member_remove', user, { group, target });
               return null;
             });
@@ -2070,6 +2156,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (credentials.kdf) target.kdf = credentials.kdf;
               delete target.totp;
               delete target.totpPending;
+              invalidateChallenges(draft, (item) => item.userId === target.id ||
+                (target.phoneHash && item.phoneHash && samePhoneHash(item.phoneHash, target.phoneHash)));
               for (const targetGroupId of membershipIds(target)) {
                 const group = draft.groups.find((item) => item.id === targetGroupId);
                 if (group) appendAudit(draft, 'password_reset', user, { group, target });
@@ -2143,6 +2231,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               }
               requireRemainingAdmin(draft, target);
               detachUserCards(draft, target);
+              invalidateChallenges(draft, (item) => item.userId === userId ||
+                (target.phoneHash && item.phoneHash && samePhoneHash(item.phoneHash, target.phoneHash)));
               for (const targetGroupId of membershipIds(target)) {
                 const group = draft.groups.find((item) => item.id === targetGroupId);
                 if (group) appendAudit(draft, 'user_delete', user, { group, target });
@@ -2421,6 +2511,16 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               }
               const recent = (draft.auditLog || []).filter((record) => record.event === 'card_create' &&
                 record.groupId === groupId && Date.parse(record.at) > now - CARD_RATE_WINDOW_MS);
+              if (draft.cards.filter((card) => card.groupId === groupId && !card.deletedAt).length >= GROUP_ACTIVE_CARD_MAX) {
+                throw new HttpError(429, 'CARD_STORAGE_QUOTA', `本组当前贺卡数量已达上限（${GROUP_ACTIVE_CARD_MAX} 张），请联系管理员整理后再投递`);
+              }
+              const dayHits = (draft.auditLog || []).filter((record) => record.event === 'card_create' && Date.parse(record.at) >= now - 24 * 60 * 60 * 1000);
+              if (dayHits.filter((record) => record.actorUserId === userId).length >= USER_CARD_DAILY_LIMIT) {
+                throw new HttpError(429, 'CARD_QUOTA_EXCEEDED', `今日投递数量已达个人上限（${USER_CARD_DAILY_LIMIT} 张），请明天再试`);
+              }
+              if (dayHits.filter((record) => record.groupId === groupId).length >= GROUP_CARD_DAILY_LIMIT) {
+                throw new HttpError(429, 'CARD_QUOTA_EXCEEDED', `本组今日投递数量已达上限（${GROUP_CARD_DAILY_LIMIT} 张），请明天再试`);
+              }
               const userHits = recent.filter((record) => record.actorUserId === userId);
               if (userHits.length >= USER_CARD_RATE_LIMIT || recent.length >= GROUP_CARD_RATE_LIMIT) {
                 const userRetry = userHits.length >= USER_CARD_RATE_LIMIT

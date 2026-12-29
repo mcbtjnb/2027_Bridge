@@ -196,7 +196,6 @@ export function createAuthUI({
   const smsRecoveryToggle = forms.recovery.querySelector('[data-toggle-sms-recovery]');
   const smsRecoveryPanel = forms.recovery.querySelector('[data-sms-recovery-panel]');
   signal.addEventListener('abort', () => { regCooldown.stop(); resetCooldown.stop(); }, { once: true });
-  smsFlow.preload();
   fields.login.totpCode = forms.login.elements.totpCode;
   fields.login.loginGroupId = forms.login.elements.loginGroupId;
   const loginGroupField = forms.login.querySelector('[data-login-group-field]');
@@ -318,7 +317,6 @@ export function createAuthUI({
 
   function setMode(next, message = '', messageType = 'error') {
     if (next !== 'login') resetMfaStep();
-    if (next === 'register') smsFlow.preload();
     if (next !== 'recovery') collapseSmsRecovery();
     mode = next;
     gate.dataset.mode = mode;

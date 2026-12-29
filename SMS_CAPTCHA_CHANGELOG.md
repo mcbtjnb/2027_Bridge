@@ -90,6 +90,9 @@
 | `SMS_TEMPLATE_REGISTER` / `SMS_TEMPLATE_RESET` / `SMS_TEMPLATE_BIND` | 赠送模板编号（默认 `100001` / `100003` / `100004`） |
 | `SMS_TEMPLATE_BIND_OLD` | 换绑时验证原手机号模板编号（默认 `100002`） |
 | `SMS_DAILY_LIMIT` | 全站每日短信硬上限（默认 `200`） |
+| `SMS_DAILY_NON_RESET_LIMIT` | 非找回类（注册+绑定+验原号）每日合并额度池上限（默认 `80`，因此至少 `200-80=120` 条/天预留给密码找回 `reset` 不被成员邀请码刷光） |
+| `SMS_DAILY_INVITER_LIMIT` | 同一邀请码（邀请人）每日可触发的 `register` 发码上限（默认 `10`，防止一个未使用邀请码给大量不同手机号刷注册短信） |
+| `SMS_DAILY_USER_BIND_LIMIT` | 同一登录账号每日 `bind`+`bind_old` 发码合并上限（默认 `10`） |
 
 ## 5. 运维与注意事项
 
@@ -134,3 +137,36 @@
 - **`TOTP_KEY` 不可直接轮换**：`TOTP_KEY` 目前同时派生手机号 AES-GCM 加密密钥、`phoneHash` HMAC 密钥、`hashIp` 密钥与 TOTP 密钥加密密钥。直接更换会导致已存手机号密文无法解密、`phoneHash` 与已绑手机号对不上、已启用 TOTP 失效。如确需轮换，必须先备份数据库，再用旧密钥离线解密迁移所有 `phoneEnc`/`phoneHash`/`smsLog`/`smsChallenges` 哈希与 TOTP 密文后才可切换。
 - **第三方脚本供应链信任面**：阿里云验证码前端脚本 `https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js` 在主页面上下文执行，理论上可读取 `localStorage` 中的会话 token；CSP 已限制脚本源为 `self` 与 `o/g/x.alicdn.com`，未加 `unsafe-inline`。这是接入阿里云验证码 2.0 官方接入方式的固有信任面。
 - **维护模式保持开启**：当前线上根页面仍为安全维护静态页、`MAINTENANCE_MODE` 默认开启。正式上线前需明确决定撤维护（恢复前端入口 `index.html`、重新构建，并在 FC 环境变量显式设置 `MAINTENANCE_MODE=false`），然后做少量真实号码的端到端冒烟测试（会产生极少量 ¥0.06/条短信费）。
+
+## 8. 第二轮范围扩大审计整改记录（存储锁、无界增长、iframe、脚本懒加载、预算分池与跨实例限流）
+
+1. **单快照锁与可用性瓶颈**
+   - `/api/health`（加内存 IP 限频 120 次/分）和 `/api/auth-config` 移到 `await store.refresh?.()` 之前直接返回，不再触发数据库读取或全局写锁（维护模式下的拦截行为不变）。
+   - `MySqlStore` 新增 `this.revision` 跟踪：`refresh()` 先执行轻量 `SELECT revision FROM bridge_state WHERE id = 1`（普通 InnoDB 读、无 `GET_LOCK`、不取大 JSON），仅当 revision 与本地一致时直接返回；不一致才读取 payload 并在内存中更新（带防回退比较防止覆盖本地刚提交的新状态）。写路径 `runMutation` 继续使用 `GET_LOCK` 全局串行锁并同步更新 `this.revision`。
+   - 热数据上限与配额：`auditLog` 在热快照中最多保留最近 **5000** 条，`idempotency` 最多 **2000** 条；每组在热快照中最多保留 **1500** 张记录（超出只裁最旧的**已撤下**卡，绝不静默删除活跃卡）；新增写卡配额：单用户每天 **50** 张、单组每天 **200** 张、单组当前活跃卡上限 **500** 张（超出返回 429 `CARD_QUOTA_EXCEEDED` / `CARD_STORAGE_QUOTA`）。
+   - 无损归档：MySQL 自动建表 `bridge_card_archive` 与 `bridge_audit_archive`；`runMutation` 在同一个 MySQL 事务里先 `INSERT IGNORE` 写入被热裁剪溢出的旧记录，再 `UPDATE bridge_state` 提交新 revision（任一步失败整体回滚，不丢数据；`INSERT IGNORE` 按主键幂等）。仅本地文件存储模式为内存裁剪不写归档表。
+   - 管理端接口限量与分页：`GET /api/admin/group` 的 `cards`/`audit` 默认每页 100 条（`cardsLimit`/`auditLimit` 1–500，`cardsOffset`/`auditOffset` 分页，`auditEvent` 服务端筛选），返回 `cardsTotal`/`auditTotal`；`invitations` 最多返回最近 500 条；`/api/admin/audit` 最多返回最近 500 条。后台 `admin.js` 的贺卡页与操作记录页增加「上一页/下一页」分页器与操作类型下拉筛选，修复分页后分组摘要计数改用精确汇总值。
+   - 新增 `GET /api/admin/archive`（仅管理员、仅 MySQL 模式）直接查询归档表，使用 `(时间, id)` 游标分页（`limit` 1–100 默认 50，返回 `nextCursor`），不读快照、不抢全局锁。
+
+2. **GitHub Pages iframe 嵌入（点击劫持）**
+   - 已确认 GitHub Pages 响应不带 `X-Frame-Options`/HTTP CSP，且 `<meta>` CSP 不支持 `frame-ancestors`。
+   - 新增首行模块 `src/auth/frameGuard.js`（作为 `src/main.js` 第一个 import）：当 `window.self !== window.top` 时立即 `document.open/write/close` 输出独立的安全警告页（含新标签页直接打开链接，地址经 HTML 转义）并 `throw` 终止后续入口脚本执行——即使 `<iframe sandbox>` 拦截跳出，也已在自身文档内清空业务与登录 UI。
+   - 新增 `public/_headers`（`X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`）：Vite 构建会复制到 `dist/_headers`，GitHub Pages 忽略它；若以后切到 Cloudflare Pages 等支持 `_headers` 的平台会自动生效。README 已修正「静态响应有 frame-ancestors 硬头」的表述边界。
+
+3. **CAPTCHA 第三方脚本延迟加载**
+   - 删除 `login.js` 启动时的 `smsFlow.preload()` 和切入注册页时的预加载，删除 `createSmsFlow` 的 `preload` 方法。
+   - `ensureReady()` 只负责取公开配置与加载脚本，现在**只在用户点击「获取验证码」触发 `send()` 时才调用**。脚本加载后才 `mountInstance()` 初始化验证码实例，并通过 `instancePromise` 等待 `getInstance` 回调真正就绪（15 秒超时、失败清空可重试），同时保留初始化与验证间隔 ≥ 2.1 秒的官方安全间隔（仅首次冷启动等待，后续实例复用无需等待）。
+   - 修复了一个极快重试竞态：`success`/`onClose`/`onError`/超时回调中同步清空 `instancePromise` 再 resolve/reject，避免用户在 `setTimeout` 重建定时器触发前点击拿到已消费过的旧实例。
+
+4. **全站短信预算分池**
+   - `reset` 找回通道与非找回用途分池：`register`+`bind`+`bind_old` 合并受 `SMS_DAILY_NON_RESET_LIMIT`（默认 80/天）限制，全站硬顶仍为 `SMS_DAILY_LIMIT`（默认 200/天），因此每天至少保留 **120 条**找回额度不被注册/绑定刷光。
+   - 新增邀请人维度每日 `register` 发码上限 `SMS_DAILY_INVITER_LIMIT`（默认 10，按服务端 `activeInviteUser` 解析出的邀请人 `userId` 记在 `smsLog.inviterId`）和账号维度每日 `bind`/`bind_old` 合并上限 `SMS_DAILY_USER_BIND_LIMIT`（默认 10）。
+   - 达到全站日预算 80% 或非找回池 80% 时各打一次 `securityLog('sms_budget', ...)` 告警日志（只在恰好跨过 80% 计数那一刻打一条，不刷屏）。
+   - 短信发送明细保留在 `smsLog`（48 小时滚动），未逐条写入分组 `auditLog`（避免管理审计被正常发码淹没）。
+
+5. **跨实例登录限速**
+   - 密码登录（`/api/session` POST 密码分支）新增 MySQL 专用小表 `bridge_rate_windows` 的共享固定窗口限流：每次请求对单个主键行 `SELECT ... FOR UPDATE` 短事务（约毫秒级、只锁对应 IP/用户名的那一行，不拿全站 `GET_LOCK`、不写大 JSON 快照）做原子计数，每 IP 30 次/分、每 (IP+用户名) 8 次/分跨 FC 实例共享；DB 限流存储故障返回 503 失败关闭；低频随机清理 1 小时前旧窗口行。本地文件存储无 `pool` 时自动回退原内存 `RateLimiter`。
+   - TOTP 登录挑战次数（`challenge.attempts`）本来就存在数据库 `sessions` 中、跨实例共享，无需重复迁移。其余普通写操作频率限制仍为单实例内存限频（配合网关/WAF 边缘限流更适合应对大规模分布式请求）。
+
+6. **管理员操作作废未完成短信 challenge**
+   - 管理员重置密码（`/api/admin/users/password`）、删除账号（`DELETE /api/admin/users`）、将成员移出分组（`DELETE /api/admin/members`）现在都会显式调用 `invalidateChallenges` 作废目标用户相关未完成的短信 challenge（含手机号维度）。后台重置密码确认框文案同步说明「未完成短信挑战失效、手机号绑定保留（可用解绑手机关闭）」。
