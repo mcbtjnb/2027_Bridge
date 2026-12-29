@@ -231,6 +231,8 @@
   letter-spacing: .02em;
   caret-color: currentColor;
 }
+.auth-control select { flex: 1; min-width: 0; height: 100%; padding: 0 12px; border: 0; color: inherit; background: transparent; font: 500 15px/1.4 inherit; }
+.auth-control select option { color: #242b33; background: #fff; }
 .auth-control input::placeholder { color: rgb(36 43 51 / 42%); opacity: 1; }
 .auth-control input:disabled { opacity: .7; }
 .auth-field:focus-within .auth-control input::placeholder { color: rgb(242 248 255 / 55%); }
