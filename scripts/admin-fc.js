@@ -48,10 +48,10 @@ async function buildAdminZip() {
   const staging = path.join(ROOT_DIR, '.deploy', 'admin');
   try {
     await rm(staging, { recursive: true, force: true });
-    await mkdir(path.join(staging, 'server'), { recursive: true });
+    await mkdir(staging, { recursive: true });
     await Promise.all([
       cp(path.join(ROOT_DIR, 'scripts', 'admin-handler.js'), path.join(staging, 'index.js')),
-      cp(path.join(ROOT_DIR, 'server', 'store.js'), path.join(staging, 'server', 'store.js')),
+      cp(path.join(ROOT_DIR, 'server'), path.join(staging, 'server'), { recursive: true }),
       cp(path.join(ROOT_DIR, 'package.json'), path.join(staging, 'package.json')),
       cp(path.join(ROOT_DIR, 'package-lock.json'), path.join(staging, 'package-lock.json')),
     ]);

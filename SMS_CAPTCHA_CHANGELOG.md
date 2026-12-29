@@ -145,9 +145,9 @@
    - `/api/health`（加内存 IP 限频 120 次/分）和 `/api/auth-config` 移到 `await store.refresh?.()` 之前直接返回，不再触发数据库读取或全局写锁（维护模式下的拦截行为不变）。
    - `MySqlStore` 新增 `this.revision` 跟踪：`refresh()` 先执行轻量 `SELECT revision FROM bridge_state WHERE id = 1`（普通 InnoDB 读、无 `GET_LOCK`、不取大 JSON），仅当 revision 与本地一致时直接返回；不一致才读取 payload 并在内存中更新（带防回退比较防止覆盖本地刚提交的新状态）。写路径 `runMutation` 继续使用 `GET_LOCK` 全局串行锁并同步更新 `this.revision`。
    - 热数据上限与配额：`auditLog` 在热快照中最多保留最近 **5000** 条，`idempotency` 最多 **2000** 条；每组在热快照中最多保留 **1500** 张记录（超出只裁最旧的**已撤下**卡，绝不静默删除活跃卡）；新增写卡配额：单用户每天 **50** 张、单组每天 **200** 张、单组当前活跃卡上限 **500** 张（超出返回 429 `CARD_QUOTA_EXCEEDED` / `CARD_STORAGE_QUOTA`）。
-   - 无损归档：MySQL 自动建表 `bridge_card_archive` 与 `bridge_audit_archive`；`runMutation` 在同一个 MySQL 事务里先 `INSERT IGNORE` 写入被热裁剪溢出的旧记录，再 `UPDATE bridge_state` 提交新 revision（任一步失败整体回滚，不丢数据；`INSERT IGNORE` 按主键幂等）。仅本地文件存储模式为内存裁剪不写归档表。
+   - 无损归档：MySQL 自动建表 `bridge_card_archive` 与 `bridge_audit_archive`；`runMutation` 在同一个 MySQL 事务里先 `INSERT IGNORE` 写入被热裁剪溢出的旧记录，再 `UPDATE bridge_state` 提交新 revision（任一步失败整体回滚，不丢数据；`INSERT IGNORE` 按主键幂等）。本地文件存储模式的归档在后续第 9 节也已补齐（写入 `archive-cards.ndjson` / `archive-audit.ndjson`）。
    - 管理端接口限量与分页：`GET /api/admin/group` 的 `cards`/`audit` 默认每页 100 条（`cardsLimit`/`auditLimit` 1–500，`cardsOffset`/`auditOffset` 分页，`auditEvent` 服务端筛选），返回 `cardsTotal`/`auditTotal`；`invitations` 最多返回最近 500 条；`/api/admin/audit` 最多返回最近 500 条。后台 `admin.js` 的贺卡页与操作记录页增加「上一页/下一页」分页器与操作类型下拉筛选，修复分页后分组摘要计数改用精确汇总值。
-   - 新增 `GET /api/admin/archive`（仅管理员、仅 MySQL 模式）直接查询归档表，使用 `(时间, id)` 游标分页（`limit` 1–100 默认 50，返回 `nextCursor`），不读快照、不抢全局锁。
+   - 新增 `GET /api/admin/archive`（仅管理员；初版仅 MySQL 模式，第 9 节起本地文件归档同样支持）直接查询归档存储，使用 `(时间, id)` 游标分页（`limit` 1–100 默认 50，返回 `nextCursor` 与 `total`），不读快照、不抢全局锁。
 
 2. **GitHub Pages iframe 嵌入（点击劫持）**
    - 已确认 GitHub Pages 响应不带 `X-Frame-Options`/HTTP CSP，且 `<meta>` CSP 不支持 `frame-ancestors`。
@@ -171,3 +171,13 @@
 
 6. **管理员操作作废未完成短信 challenge**
    - 管理员重置密码（`/api/admin/users/password`）、删除账号（`DELETE /api/admin/users`）、将成员移出分组（`DELETE /api/admin/members`）现在都会显式调用 `invalidateChallenges` 作废目标用户相关未完成的短信 challenge（含手机号维度）。后台重置密码确认框文案同步说明「未完成短信挑战失效、手机号绑定保留（可用解绑手机关闭）」。
+
+## 9. 第三轮审计整改（路由白名单、双端归档与后台入口、独立配额计数、持久登录审计链、CLI 一致性、CI）
+
+- **未知 API 路径防放大**：导出 `KNOWN_API_ROUTES` 白名单，非维护模式下所有非白名单 `/api/*` 请求在 `store.refresh()` 之前直接返回 404（`/api/health` 与 `/api/auth-config` 仍最先短路）；`apiFailureLimiter` 现统计 400/401/403/404；所有业务 API 请求前另加单实例内存通用 IP 限频（120 次/分）。回归测试断言 `KNOWN_API_ROUTES` 与 switch 分支严格一致，防后续加路由漏同步。
+- **`checkSmsCode` 错误码收窄（经 0 成本真实阿里云实测）**：实测阿里云 `CheckSmsVerifyCode` 对错码、已消费旧码、非法码格式、不存在的 `schemeName` 全部统一返回 HTTP 400 + `isv.ValidateFail`。因此 catch 分支移除兜底 `statusCode === 400 || 404`，只认 `codeValue === 'isv.ValidateFail'` 返回 `false`；其余非预期 400/404（如凭据 `InvalidAccessKeyId`）打 `console.warn` 告警并抛 503 `SMS_CHECK_UNAVAILABLE` 失败关闭，不再伪装成用户输错码。
+- **本地 JSON 模式无损归档 + 后台归档入口**：本地 `Store` 溢出裁剪记录先追加写入数据目录下的 `archive-cards.ndjson` 与 `archive-audit.ndjson`（`0600`，读取时按 `id` 去重防崩溃重放重复），再原子替换主快照。`Store` 与 `MySqlStore` 统一实现 `readArchive` 和 `archiveCounts`；`/api/admin/archive` 与 `/api/admin/group` 的 `cardsArchivedTotal`/`auditArchivedTotal` 在两种存储模式下均可用。管理后台贺卡页与审计页增加「查看归档」面板（游标分页、上一页/下一页用游标栈回退、显示归档总数与热点总数），页签/分组切换自动收起。`.gitignore` 增加 `data/*.ndjson`；README 提醒本地 `archive-*.ndjson` 与 `river-post.json` 一样需要纳入备份。
+- **贺卡配额独立于热点审计**：新增顶层 `cardCounters` 对象映射（按东八区日期存 `d:u`/`d:g` 日计数、按分钟桶存 `m:u`/`m:g` 计数，`validateV4` 严格校验格式与上限，`completeRuntimeState` 自动清理过期键）。写卡每分钟/每日检查与递增在同一存储事务内完成，不再扫描或依赖 `auditLog`，审计移入归档后配额永不重置。活跃卡硬顶默认从 500 提到 **1500**（`CARD_GROUP_ACTIVE_MAX` 环境变量可调，200–10000），热快照每组保留上限相应调为 2500（且不低于该组活跃卡数），避免普通热组轻易撞墙。
+- **持久化登录与会话审计链**：`appendAudit`、`invalidateChallenges` 抽至纯函数模块 `server/stateOps.js` 供服务端与 CLI 共用。新增持久审计事件 `login_success`、`mfa_success`（区分 `authMethod: password|totp|recovery_code`）、`logout`、`password_change`、`totp_enable`、`totp_disable`、`group_switch`、`user_add`、`role_grant`，记录 `sessionHash`（与卡片 `createdSessionHash` 同一哈希）、IP、`userAgent`（去控制字符、最长 200）等；后台审计展示登录方式、User-Agent 与新中文标签。成功事件在创建/注销会话的同一事务内写入；溢出后同样进无损归档，卡片 → 会话哈希 → 登录 → 退出全链路长期可查。**失败登录刻意不逐条写 `auditLog`**（避免暴力破解每次触发全局锁+整行快照写放大），继续走 stdout `securityLog`（已补 `userAgent`）与跨实例 `bridge_rate_windows` 限速。
+- **CLI 与运维函数一致性**：`scripts/users.js` 的 `add`/`password`/`remove` 写入审计（操作者 `CLI运维`），`password`/`remove` 作废目标未完成短信挑战，`remove` 补写 `authorAccount` 署名快照（此前 CLI 删号匿名卡丢 `userId` 后不可溯）。`scripts/admin-handler.js` 的 `create-user`/`grant-admin` 写入 `user_add`/`role_grant` 审计。修复 `scripts/admin-fc.js` 打包缺文件 bug：原先只拷 `server/store.js`，未拷 `store.js` 依赖的 `sms.js` 与新模块，现改为复制整个 `server/` 目录。
+- **开发入口与 CI**：新增 `index.dev.html`，`vite.config.js` 仅在 `command === 'serve'` 时把 `/` 映射到它，`scripts/dev.js` 显式传 `MAINTENANCE_MODE=false`，`npm run dev` 恢复完整应用开发（生产 `index.html` 维护页不动）。新增可重复执行的 `scripts/test-security.mjs` 与 `npm test`（本地起随机端口 mock 阿里云上游、临时数据目录、测试后清理并显式退出，不触网不触库）；`.github/workflows/pages.yml` 新增 `test` job（语法检查、`npm run test`、`npm audit --omit=dev`）作为 `build`/`deploy` 前置门禁，并将所有 `actions/*` 固定到当前 tag 对应的 commit SHA。

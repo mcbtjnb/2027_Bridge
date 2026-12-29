@@ -59,6 +59,8 @@ const host = process.env.HOST || '127.0.0.1';
 start('API 服务', [path.join(rootDir, 'server.js'), '--api-only', '--port', '8787', '--host', host], {
   ...process.env,
   HOST: host,
+  MAINTENANCE_MODE: 'false',
+  ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS || '',
 });
 start('Vite', [viteBin, '--host', host, ...process.argv.slice(2)]);
 

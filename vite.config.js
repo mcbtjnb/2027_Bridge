@@ -1,11 +1,35 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { defineConfig, loadEnv } from 'vite';
 
-export default defineConfig(({ mode }) => {
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const apiOrigin = env.VITE_API_ORIGIN ? new URL(env.VITE_API_ORIGIN).origin : '';
   return {
     base: env.VITE_BASE_PATH || '/',
-    plugins: [{
+    plugins: [
+      ...(command === 'serve' ? [{
+        name: 'dev-entry-html',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            const pathname = String(req.url || '').split('?')[0];
+            if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+              try {
+                const html = await readFile(path.join(ROOT_DIR, 'index.dev.html'), 'utf8');
+                res.statusCode = 200;
+                res.setHeader('Content-Type', 'text/html; charset=utf-8');
+                res.end(await server.transformIndexHtml(req.url, html));
+                return;
+              } catch {}
+            }
+            next();
+          });
+        },
+      }] : []),
+      {
       name: 'content-security-policy',
       transformIndexHtml: () => [{
         tag: 'meta',
@@ -15,7 +39,8 @@ export default defineConfig(({ mode }) => {
         },
         injectTo: 'head',
       }],
-    }],
+      },
+    ],
     server: {
       host: '127.0.0.1',
       allowedHosts: ['localhost', '127.0.0.1', '::1'],

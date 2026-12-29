@@ -1,6 +1,7 @@
 node_modules/
 dist/
 data/*.json
+data/*.ndjson
 data/*.tmp
 *.tmp
 *.log

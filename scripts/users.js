@@ -12,6 +12,9 @@ import {
   sha256,
   INVITE_TTL_MS,
 } from '../server/store.js';
+import { appendAudit, invalidateChallenges } from '../server/stateOps.js';
+
+const CLI_ACTOR = { id: 'cli', name: 'CLI运维' };
 
 const MAX_SECRET_LINE_BYTES = 1024;
 const MAX_SECRET_TOTAL_BYTES = 4096;
@@ -26,7 +29,8 @@ const USAGE = `用户管理（list/trace 可在线只读执行；写命令要求
   - add/password 的密码和 trace 的邀请码只从隐藏 TTY 或 stdin 读取，不接受 --password、--code 或其值形式。
   - 密码自动化输入为两行（新密码、确认密码）；邀请码自动化输入为一行。单行最多 1024 字节，总计最多 4096 字节。
   - 新密码须为 8–64 位，并包含大写字母、小写字母和数字；建议包含特殊符号，不会自动 NFC 规范化。
-  - password 逐用户重置密码并撤销该用户全部会话，可用于解除 v1 迁移继承的共享旧密码。
+  - password 逐用户重置密码并撤销该用户全部会话、作废其未完成的短信挑战并写入审计，可用于解除 v1 迁移继承的共享旧密码。
+  - add/password/remove 等 CLI 写操作均写入操作审计（操作者标记为 CLI运维），remove 保留贺卡 authorAccount 署名快照并作废相关短信挑战。
   - 所有结果均输出 JSONL；list 含 name/group/createdAt，trace 含邀请关系快照，成员移除后仍可查询。
   - remove 删除用户、其会话和幂等记录并保留贺卡；新邀请码有效期为 30 天。
 `;
@@ -377,6 +381,7 @@ async function main() {
           createdAt: now,
         };
         draft.users.push(user);
+        appendAudit(draft, 'user_add', CLI_ACTOR, { group, target: user });
         return { name: user.name, groupName: group.name };
       });
       writeJsonLine({ added: true, name: result.name, group: result.groupName });
@@ -393,6 +398,8 @@ async function main() {
         user.kdf = credentials.kdf;
         delete user.totpPending;
         draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
+        invalidateChallenges(draft, (item) => item.userId === user.id || (user.phoneHash && item.phoneHash === user.phoneHash));
+        appendAudit(draft, 'password_reset', CLI_ACTOR, { group: draft.groups.find((g) => g.id === user.groupId), target: user });
         return { name: user.name, id: user.id };
       });
       writeJsonLine({ passwordReset: true, name: result.name, sessionsRevoked: true });
@@ -407,10 +414,13 @@ async function main() {
       draft.cards = draft.cards.map((card) => {
         if (card.userId !== user.id) return card;
         const copy = { ...card };
+        if (!copy.authorAccount) copy.authorAccount = { id: user.id, name: user.name };
         delete copy.userId;
         delete copy.clientId;
         return copy;
       });
+      invalidateChallenges(draft, (item) => item.userId === user.id || (user.phoneHash && item.phoneHash === user.phoneHash));
+      appendAudit(draft, 'user_delete', CLI_ACTOR, { group, target: { id: user.id, name: user.name } });
       return { name: user.name, groupName: group.name };
     });
     writeJsonLine({ removed: true, name: result.name, group: result.groupName, cardsRetained: true });

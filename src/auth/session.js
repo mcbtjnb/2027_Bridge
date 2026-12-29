@@ -403,10 +403,16 @@ export function createCardSession({
 
   async function readAdminGroup(groupId, params = {}) {
     const query = new URLSearchParams({ groupId });
-    for (const key of ['cardsOffset', 'auditOffset', 'auditEvent']) {
+    for (const key of ['cardsOffset', 'auditOffset', 'auditEvent', 'invitationsOffset']) {
       if (params[key]) query.set(key, String(params[key]));
     }
     return (await request(`/api/admin/group?${query}`)).data;
+  }
+
+  async function listAdminArchive(groupId, { type = 'audit', cursor = '', limit = 50 } = {}) {
+    const query = new URLSearchParams({ groupId, type, limit: String(limit) });
+    if (cursor) query.set('cursor', cursor);
+    return (await request(`/api/admin/archive?${query}`)).data;
   }
 
   async function renameAdminGroup(groupId, name) {
@@ -678,6 +684,7 @@ export function createCardSession({
     createGroup,
     listAdminGroups,
     readAdminGroup,
+    listAdminArchive,
     renameAdminGroup,
     deleteAdminGroup,
     removeAdminMember,

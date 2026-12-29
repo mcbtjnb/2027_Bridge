@@ -57,7 +57,7 @@ npm run dev
 | Vite | `http://127.0.0.1:5173` | 前端开发、热更新 |
 | Node API | `http://127.0.0.1:8787` | 登录、贺卡和实时事件 |
 
-开发与 API 服务默认都只监听回环地址 `127.0.0.1`。`scripts/dev.js` 会把 `HOST`（默认 `127.0.0.1`）同时传给 Node API 和 Vite；显式设置 `HOST`（如 `HOST=::1 npm run dev`）可改用其他回环地址。`dev.js` 处理 `SIGINT`、`SIGTERM` 和 `SIGHUP`，退出或终端挂断时会清理 API 与 Vite 两个子进程，避免残留进程继续占用端口或暴露服务。
+开发与 API 服务默认都只监听回环地址 `127.0.0.1`。在网站处于线上安全维护模式期间，仓库根目录的生产 `index.html` 仍是维护静态页，因此开发模式由 `vite.config.js` 的 `dev-entry-html` 插件把 `/` 映射到开发专用入口 **`index.dev.html`**（生产 `npm run build` 不使用它），且 `scripts/dev.js` 会显式给本地 API 子进程设置 `MAINTENANCE_MODE=false`，所以直接执行 `npm run dev` 即可调试完整前端与 API。`scripts/dev.js` 会把 `HOST`（默认 `127.0.0.1`）同时传给 Node API 和 Vite；`dev.js` 处理 `SIGINT`、`SIGTERM` 和 `SIGHUP`，退出或终端挂断时会清理 API 与 Vite 两个子进程。
 
 Vite 已将 `/api` 代理到 `http://127.0.0.1:8787`。`vite.config.js` 还配置了开发期防护：
 
@@ -69,7 +69,7 @@ Vite 已将 `/api` 代理到 `http://127.0.0.1:8787`。`vite.config.js` 还配�
 如需分别启动两个进程：
 
 ```bash
-npm run server      # 终端一：API，默认 127.0.0.1:8787
+MAINTENANCE_MODE=false npm run server   # 终端一：API，默认 127.0.0.1:8787（本地维护期调试需显式关闭维护模式）
 npm run dev:client  # 终端二：Vite，默认 127.0.0.1:5173
 ```
 
@@ -375,12 +375,12 @@ Authorization: Bearer <token>
 | `PUT /api/profile/totp` | 使用 `{code}` 启用 TOTP | 新 token、最新会话资料及 8 个一次性恢复码 |
 | `DELETE /api/profile/totp` | 使用 `{currentPassword, code}` 停用 TOTP，code 可为恢复码 | 新 token 与最新会话资料 |
 | `GET /api/cards` | 获取当前分组贺卡 | `{cards}` |
-| `POST /api/cards` | 使用 `expectedGroupId` 声明页面当前分组并投递，支持 `clientId` 幂等；另限制个人每日 50 张、单组每日 200 张、单组活跃卡最多 500 张 | `201 {card,groupId}`；重复键为 `200`，同键异载荷为 `409`，分组漂移为 `409 GROUP_CONTEXT_CHANGED`，超配额 `429 CARD_QUOTA_EXCEEDED`/`CARD_STORAGE_QUOTA` |
+| `POST /api/cards` | 使用 `expectedGroupId` 声明页面当前分组并投递，支持 `clientId` 幂等；配额由独立 `cardCounters` 计数（不依赖会归档的 `auditLog`）：个人每日 50 张、单组每日 200 张、个人每分钟 5 张、组每分钟 30 张；单组活跃卡默认最多 1500 张（环境变量 `CARD_GROUP_ACTIVE_MAX` 可调） | `201 {card,groupId}`；重复键为 `200`，同键异载荷为 `409`，分组漂移为 `409 GROUP_CONTEXT_CHANGED`，超配额 `429 CARD_QUOTA_EXCEEDED`/`CARD_STORAGE_QUOTA` |
 | `GET /api/admin/groups` | 管理员列出有效组与墓碑组及成员、贺卡数量 | `{groups,deletedGroups}` |
 | `PATCH /api/admin/groups` | 使用 `{groupId,name}` 修改分组名称 | `{renamed:true,group}` |
 | `DELETE /api/admin/groups` | 使用 `{groupId,confirmName}` 软删除分组并保留墓碑历史 | `{deleted:true,groupId}`；唯一有效分组及仍有单组成员时拒绝 |
-| `GET /api/admin/group?groupId=...` | 读取指定有效组或墓碑组的成员（含 `phoneMasked`、`phoneBoundAt` 脱敏手机信息）、贺卡分页、邀请历史和审计分页；可选 `cardsOffset`/`cardsLimit`、`auditOffset`/`auditLimit`、`auditEvent` 参数（limit 默认 100、最大 500） | `{group,members,cards,cardsTotal,invitations,audit,auditTotal}` |
-| `GET /api/admin/archive?groupId=...` | 管理员分页查询 MySQL 独立归档表中的历史溢出记录；参数 `type=cards|audit`（默认 audit）、`limit`（默认 50、最大 100）、`cursor`（上一页返回的 `nextCursor`） | `{items,nextCursor}`；不走 JSON 快照全局锁 |
+| `GET /api/admin/group?groupId=...` | 读取指定有效组或墓碑组的成员、贺卡分页、邀请分页和审计分页；可选 `cardsOffset`/`cardsLimit`、`auditOffset`/`auditLimit`、`auditEvent`、`invitationsOffset`/`invitationsLimit`（limit 默认 100、最大 500） | `{group,members,cards,cardsTotal,cardsArchivedTotal,invitations,invitationsTotal,audit,auditTotal,auditArchivedTotal}` |
+| `GET /api/admin/archive?groupId=...` | 管理员游标分页查询历史归档（MySQL 查归档表；本地文件模式查 `archive-cards.ndjson`/`archive-audit.ndjson`）；参数 `type=cards|audit`（默认 audit）、`limit`（默认 50、最大 100）、`cursor`（上一页返回的 `nextCursor`） | `{items,nextCursor,total}`；不读快照、不抢全局写锁 |
 | `DELETE /api/admin/members` | 使用 `{userId,groupId}` 将成员移出分组 | `{removed:true}`；不能移除唯一分组 |
 | `PUT /api/admin/users/password` | 使用 `{userId,password,confirmPassword}` 重置成员密码 | `{reset:true}`；清除其会话与 TOTP |
 | `DELETE /api/admin/users/phone` | 管理员使用 `{userId,confirmName}` 清除成员手机号绑定（用于号码丢失、号码回收或被恶意换绑后的恢复） | `{removed:true}`（未绑定则 `{removed:false}`）；作废相关未完成短信挑战并写 `phone_unbind` 审计 |

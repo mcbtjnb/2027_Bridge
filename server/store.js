@@ -1,10 +1,11 @@
-import { chmod, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, open, readFile, readdir, rename, stat, unlink } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
 import { pruneSmsLog, isValidSmsLogEntry, isValidSmsChallenge, isValidPhoneHistoryEntry } from './sms.js';
+import { pruneCardCounters } from './stateOps.js';
 
 const BRIDGE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const scryptAsync = promisify(scrypt);
@@ -15,8 +16,11 @@ const TMP_STALE_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_QUEUE = 64;
 export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const IDEMPOTENCY_TTL_MS = INVITE_TTL_MS;
-export const GROUP_ACTIVE_CARD_MAX = 500;
-export const GROUP_CARD_RETAINED_MAX = 1500;
+export const GROUP_ACTIVE_CARD_MAX = (() => {
+  const value = Number(process.env.CARD_GROUP_ACTIVE_MAX || 1500);
+  return Number.isInteger(value) && value >= 200 && value <= 10000 ? value : 1500;
+})();
+export const GROUP_CARD_RETAINED_MAX = 2500;
 export const AUDIT_HOT_MAX = 5000;
 export const IDEMPOTENCY_HOT_MAX = 2000;
 export const USER_CARD_DAILY_LIMIT = 50;
@@ -143,7 +147,7 @@ function isValidIsoDate(value) {
 }
 
 function emptyState() {
-  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [], smsLog: [], smsChallenges: [] };
+  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [], smsLog: [], smsChallenges: [], cardCounters: {} };
 }
 
 function pruneDraftSessions(draft) {
@@ -164,7 +168,11 @@ function pruneHotCollections(state) {
   const evictedAudit = state.auditLog.length > AUDIT_HOT_MAX ? state.auditLog.splice(0, state.auditLog.length - AUDIT_HOT_MAX) : [];
   sortCards(state.cards);
   const groupCounts = new Map();
-  for (const card of state.cards) groupCounts.set(card.groupId, (groupCounts.get(card.groupId) || 0) + 1);
+  const activeCounts = new Map();
+  for (const card of state.cards) {
+    groupCounts.set(card.groupId, (groupCounts.get(card.groupId) || 0) + 1);
+    if (!card.deletedAt) activeCounts.set(card.groupId, (activeCounts.get(card.groupId) || 0) + 1);
+  }
   const withdrawnByGroup = new Map();
   for (let i = state.cards.length - 1; i >= 0; i -= 1) {
     const card = state.cards[i];
@@ -174,7 +182,7 @@ function pruneHotCollections(state) {
   }
   const evictedIds = new Set();
   for (const [groupId, withdrawn] of withdrawnByGroup) {
-    let excess = (groupCounts.get(groupId) || 0) - GROUP_CARD_RETAINED_MAX;
+    let excess = (groupCounts.get(groupId) || 0) - Math.max(GROUP_CARD_RETAINED_MAX, activeCounts.get(groupId) || 0);
     for (const card of withdrawn) {
       if (excess <= 0) break;
       evictedIds.add(card.id);
@@ -453,12 +461,14 @@ function checkIdempotency(records, groupIds, usersById, cardsByKey) {
 const AUDIT_EVENTS = new Set([
   'card_create', 'card_delete', 'group_create', 'group_rename', 'group_delete',
   'user_rename', 'user_delete', 'member_remove', 'password_reset', 'invite_rotate',
-  'password_reset_sms', 'phone_bind', 'phone_unbind',
+  'password_reset_sms', 'phone_bind', 'phone_unbind', 'login_success', 'mfa_success',
+  'logout', 'password_change', 'totp_enable', 'totp_disable', 'group_switch', 'user_add', 'role_grant',
 ]);
 const AUDIT_KEYS = new Set([
   'id', 'event', 'at', 'actorUserId', 'actorName', 'groupId', 'groupName',
   'targetUserId', 'targetUserName', 'cardId', 'sessionHash', 'ip', 'fromName', 'toName',
   'oldPhoneMasked', 'newPhoneMasked', 'phoneAction', 'challengeId', 'providerMessageId',
+  'authMethod', 'userAgent',
 ]);
 
 function checkAuditLog(records) {
@@ -510,6 +520,12 @@ function checkAuditLog(records) {
     }
     if (hasOwn(record, 'providerMessageId') && (typeof record.providerMessageId !== 'string' || !record.providerMessageId || record.providerMessageId.length > 128)) {
       throw new Error('审计记录服务商消息 ID 无效');
+    }
+    if (hasOwn(record, 'authMethod') && !['password', 'totp', 'recovery_code'].includes(record.authMethod)) {
+      throw new Error('审计记录登录方式无效');
+    }
+    if (hasOwn(record, 'userAgent') && (typeof record.userAgent !== 'string' || !record.userAgent || record.userAgent.length > 200 || /[\u0000-\u001f\u007f]/.test(record.userAgent))) {
+      throw new Error('审计记录 User-Agent 无效');
     }
     ids.add(record.id);
   }
@@ -565,6 +581,14 @@ function validateV4(data) {
   }
   if (data.smsChallenges !== undefined && (!Array.isArray(data.smsChallenges) || data.smsChallenges.length > 2500 || !data.smsChallenges.every(isValidSmsChallenge))) {
     throw new Error('短信验证挑战记录无效');
+  }
+  if (data.cardCounters !== undefined) {
+    if (!isObject(data.cardCounters) || Object.keys(data.cardCounters).length > 10_000 ||
+        !Object.entries(data.cardCounters).every(([key, count]) =>
+          key.length <= 110 && /^(?:d|m):(?:u|g):[A-Za-z0-9-]{1,64}:(?:\d{4}-\d{2}-\d{2}|\d{6,10})$/.test(key) &&
+          Number.isInteger(count) && count >= 0 && count <= 1_000_000)) {
+      throw new Error('贺卡配额计数器无效');
+    }
   }
 }
 
@@ -661,6 +685,8 @@ function migrateData(data) {
   if (!loaded.auditLog) loaded.auditLog = [];
   if (!Array.isArray(loaded.smsLog)) loaded.smsLog = [];
   if (!Array.isArray(loaded.smsChallenges)) loaded.smsChallenges = [];
+  if (!isObject(loaded.cardCounters)) loaded.cardCounters = {};
+  pruneCardCounters(loaded);
   pruneSmsLog(loaded);
   pruneDraftSessions(loaded);
   pruneIdempotency(loaded);
@@ -693,6 +719,7 @@ function processAlive(pid) {
 function completeRuntimeState(draft, previous) {
   if (!draft.auditLog) draft.auditLog = [];
   if (!Array.isArray(draft.smsChallenges)) draft.smsChallenges = [];
+  pruneCardCounters(draft);
   pruneSmsLog(draft);
   const previousUsers = new Map(previous.users.map((user) => [user.id, user]));
   const now = Date.now();
@@ -758,6 +785,8 @@ export class Store {
   constructor(filePath = resolveDataFile(), { maxQueue = DEFAULT_MAX_QUEUE } = {}) {
     if (!Number.isInteger(maxQueue) || maxQueue < 1) throw new TypeError('maxQueue 必须是正整数');
     this.filePath = path.resolve(filePath);
+    this.cardsArchivePath = path.join(path.dirname(this.filePath), 'archive-cards.ndjson');
+    this.auditArchivePath = path.join(path.dirname(this.filePath), 'archive-audit.ndjson');
     this.state = emptyState();
     this.queue = Promise.resolve();
     this.maxQueue = maxQueue;
@@ -1019,15 +1048,74 @@ export class Store {
     pruneIdempotency(draft);
     const result = await fn(draft, signal);
     throwIfAborted(signal);
-    completeRuntimeState(draft, this.state);
+    const { evictedCards, evictedAudit } = completeRuntimeState(draft, this.state);
     pruneDraftSessions(draft);
     pruneIdempotency(draft);
     validateV4(draft);
     if (isDeepStrictEqual(draft, this.state)) return result;
     throwIfAborted(signal);
+    if (!this.readOnly) await this.appendLocalArchive(evictedCards, evictedAudit);
     await this.persist(draft);
     this.state = draft;
     return result;
+  }
+
+  async appendLocalArchive(evictedCards, evictedAudit) {
+    for (const [filePath, items] of [[this.cardsArchivePath, evictedCards], [this.auditArchivePath, evictedAudit]]) {
+      if (!items?.length) continue;
+      const text = `${items.map((item) => JSON.stringify(item)).join('\n')}\n`;
+      await appendFile(filePath, text, { encoding: 'utf8', mode: 0o600 });
+    }
+  }
+
+  async readLocalArchiveMap(type) {
+    const filePath = type === 'cards' ? this.cardsArchivePath : this.auditArchivePath;
+    let text;
+    try {
+      text = await readFile(filePath, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return new Map();
+      throw error;
+    }
+    const map = new Map();
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const item = JSON.parse(line);
+        if (isObject(item) && typeof item.id === 'string' && item.id) map.set(item.id, item);
+      } catch {}
+    }
+    return map;
+  }
+
+  async readArchive({ type, groupId, cursor = '', limit = 50 }) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)));
+    const map = await this.readLocalArchiveMap(type);
+    const allRows = [...map.values()].filter((item) => item.groupId === groupId).map((item) => ({
+      id: item.id,
+      sortKey: type === 'cards' ? item.createdAt : item.at,
+      item,
+    })).sort((a, b) => b.sortKey.localeCompare(a.sortKey) || b.id.localeCompare(a.id));
+    let rows = allRows;
+    if (cursor) {
+      const sep = cursor.lastIndexOf('|');
+      const cursorTs = sep > 0 ? cursor.slice(0, sep) : '';
+      const cursorId = sep > 0 ? cursor.slice(sep + 1) : '';
+      rows = rows.filter((row) => row.sortKey < cursorTs || (row.sortKey === cursorTs && row.id < cursorId));
+    }
+    const page = rows.slice(0, safeLimit);
+    const nextCursor = page.length === safeLimit && rows.length > safeLimit
+      ? `${page[page.length - 1].sortKey}|${page[page.length - 1].id}` : null;
+    return { records: page.map((row) => row.item), nextCursor, total: allRows.length };
+  }
+
+  async archiveCounts(groupId) {
+    const [cards, audit] = await Promise.all([this.readLocalArchiveMap('cards'), this.readLocalArchiveMap('audit')]);
+    let cardCount = 0;
+    let auditCount = 0;
+    for (const item of cards.values()) if (item.groupId === groupId) cardCount += 1;
+    for (const item of audit.values()) if (item.groupId === groupId) auditCount += 1;
+    return { cards: cardCount, audit: auditCount };
   }
 
   pruneExpiredSessions() {
@@ -1246,6 +1334,37 @@ export class MySqlStore extends Store {
       if (locked) await connection.query('SELECT RELEASE_LOCK(?)', [MYSQL_LOCK_NAME]).catch(() => {});
       connection.release();
     }
+  }
+
+  async readArchive({ type, groupId, cursor = '', limit = 50 }) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 50)));
+    const table = type === 'cards' ? 'bridge_card_archive' : 'bridge_audit_archive';
+    const col = type === 'cards' ? 'created_at' : 'at';
+    let cursorTs = '';
+    let cursorId = '';
+    if (cursor) {
+      const sep = cursor.lastIndexOf('|');
+      cursorTs = sep > 0 ? cursor.slice(0, sep) : '';
+      cursorId = sep > 0 ? cursor.slice(sep + 1) : '';
+    }
+    const where = cursorTs ? `WHERE group_id = ? AND (${col} < ? OR (${col} = ? AND id < ?))` : 'WHERE group_id = ?';
+    const params = cursorTs ? [groupId, cursorTs, cursorTs, cursorId] : [groupId];
+    const [rows] = await this.pool.execute(
+      `SELECT id, ${col} AS sortKey, payload FROM ${table} ${where} ORDER BY ${col} DESC, id DESC LIMIT ${safeLimit}`,
+      params,
+    );
+    const [countRows] = await this.pool.execute(`SELECT COUNT(*) AS c FROM ${table} WHERE group_id = ?`, [groupId]);
+    const records = rows.map((row) => (typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload));
+    const nextCursor = rows.length === safeLimit ? `${rows[rows.length - 1].sortKey}|${rows[rows.length - 1].id}` : null;
+    return { records, nextCursor, total: Number(countRows[0]?.c || 0) };
+  }
+
+  async archiveCounts(groupId) {
+    const [[cardRows], [auditRows]] = await Promise.all([
+      this.pool.execute('SELECT COUNT(*) AS c FROM bridge_card_archive WHERE group_id = ?', [groupId]),
+      this.pool.execute('SELECT COUNT(*) AS c FROM bridge_audit_archive WHERE group_id = ?', [groupId]),
+    ]);
+    return { cards: Number(cardRows[0]?.c || 0), audit: Number(auditRows[0]?.c || 0) };
   }
 
   async importState(state) {

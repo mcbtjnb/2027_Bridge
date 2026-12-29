@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#071321" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#071321" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="底特律河畔的雪夜，在大使桥与城市灯光下写一张贺卡，把它投入河边邮局。" />
+    <link rel="preload" href="/assets/sky.webp" as="image" fetchpriority="high" />
+    <link rel="preload" href="/assets/fonts/montserrat-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <title>新年邮局 · 你好，2027</title>
+  </head>
+  <body>
+    <main id="app" aria-label="大使桥河边雪景三维场景">
+      <div id="loading" role="status">
+        <span class="loading-line"></span>
+        <p>DETROIT RIVER</p>
+        <span id="loading-label">正在落雪…</span>
+      </div>
+      <div id="scene-label" aria-hidden="true">
+        <span>AMBASSADOR BRIDGE</span>
+        <small>DETROIT RIVER · WINTER NIGHT</small>
+      </div>
+      <div id="hint"><span></span></div>
+       <div id="announcement" class="sr-only" aria-live="polite"></div>
+      <div id="error" hidden></div>
+    </main>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

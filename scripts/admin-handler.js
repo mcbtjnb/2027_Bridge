@@ -8,6 +8,9 @@ import {
   formatInviteCode,
   INVITE_TTL_MS,
 } from './server/store.js';
+import { appendAudit } from './server/stateOps.js';
+
+const OPS_ACTOR = { id: 'fc_ops', name: '运维脚本' };
 
 const TEST_GROUP = '__bridge_test__';
 const TEST_GROUP_PREFIX = '__bridge_test';
@@ -108,6 +111,7 @@ async function createUser(store, input) {
     };
     draft.groups.push(group);
     draft.users.push(user);
+    appendAudit(draft, 'user_add', OPS_ACTOR, { group, target: user });
     return {
       name: user.name,
       group: group.name,
@@ -125,6 +129,7 @@ async function grantAdmin(store, input) {
     const user = draft.users.find((item) => item.normalizedName === normalizeName(name));
     if (!user) throw new Error('未找到该用户');
     user.role = 'admin';
+    appendAudit(draft, 'role_grant', OPS_ACTOR, { group: draft.groups.find((g) => g.id === user.groupId), target: user });
     return { name: user.name, role: user.role };
   });
 }

@@ -353,8 +353,8 @@ export function makeHttpHelpers(HttpError) {
       if (codeValue === 'FREQUENCY_FAIL' || codeValue === 'BUSINESS_LIMIT_CONTROL') {
         throw new HttpError(429, 'SMS_CHECK_LIMITED', '核验请求过于频繁，请稍后再试');
       }
-      if (codeValue === 'isv.ValidateFail' || error?.statusCode === 400 || error?.statusCode === 404) return false;
-      console.warn(`[sms] check error code=${codeValue || 'NETWORK'}`);
+      if (codeValue === 'isv.ValidateFail') return false;
+      console.warn(`[sms] check error code=${codeValue || 'NETWORK'} status=${error?.statusCode || 'unknown'}`);
       throw new HttpError(503, 'SMS_CHECK_UNAVAILABLE', '短信核验暂时不可用，请稍后重试');
     }
   };

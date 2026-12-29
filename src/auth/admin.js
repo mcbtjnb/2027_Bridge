@@ -19,8 +19,17 @@ const AUDIT_EVENT_LABELS = {
   member_remove: '移出成员',
   password_reset: '重置密码',
   password_reset_sms: '短信找回重置密码',
+  password_change: '修改密码',
   phone_bind: '绑定/换绑手机号',
   phone_unbind: '管理员解绑手机号',
+  login_success: '密码登录',
+  mfa_success: '动态验证登录',
+  logout: '退出登录',
+  totp_enable: '启用动态验证',
+  totp_disable: '停用动态验证',
+  group_switch: '切换分组',
+  user_add: '创建账号',
+  role_grant: '授予管理员权限',
   invite_rotate: '轮换邀请码',
 };
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
@@ -156,6 +165,14 @@ export function createAdminPanel({
           <div class="admin-audit-list" data-admin-audit-list></div>
           <p class="admin-status" data-admin-audit-status role="status" aria-live="polite"></p>
         </section>
+        <section class="admin-panel" data-admin-archive-panel hidden>
+          <div class="admin-section-head">
+            <h3 class="admin-section-title" data-admin-archive-title>历史归档</h3>
+            <button type="button" class="admin-btn admin-btn-quiet" data-admin-archive-close data-admin-action>收起归档</button>
+          </div>
+          <p class="admin-help" data-admin-archive-desc></p>
+          <div class="admin-card-list" data-admin-archive-list></div>
+        </section>
       </div>
     </section>`;
   root.append(trigger, overlay);
@@ -185,6 +202,10 @@ export function createAdminPanel({
   const auditDesc = q('[data-admin-audit-desc]');
   const auditList = q('[data-admin-audit-list]');
   const auditStatus = q('[data-admin-audit-status]');
+  const archivePanel = q('[data-admin-archive-panel]');
+  const archiveTitle = q('[data-admin-archive-title]');
+  const archiveDesc = q('[data-admin-archive-desc]');
+  const archiveList = q('[data-admin-archive-list]');
 
   let current = null;
   let openState = false;
@@ -195,7 +216,10 @@ export function createAdminPanel({
   let selectedGroupId = '';
   let cardsOffset = 0;
   let auditOffset = 0;
+  let invitationsOffset = 0;
   let auditEventFilter = '';
+  let archiveState = null;
+  let archiveSeq = 0;
   let loadSeq = 0;
   let actionSeq = 0;
   let actionPending = false;
@@ -770,7 +794,7 @@ export function createAdminPanel({
     const withdrawnCards = cards.filter(isWithdrawnCard);
     const deleted = isSelectedGroupDeleted();
     const memberById = new Map((Array.isArray(detail.members) ? detail.members : []).map((member) => [member.id, member]));
-    cardsDesc.textContent = `「${detail.group.name}」当前贺卡 ${currentCards.length} 张，已撤下 ${withdrawnCards.length} 张（历史保留）。署名仅为登录用户名或匿名，投稿账号与撤卡信息仅管理员可见。`;
+
 
     const buildCardItem = (card) => {
       const withdrawn = isWithdrawnCard(card);
@@ -857,10 +881,14 @@ export function createAdminPanel({
       return section;
     };
 
+    cardsDesc.textContent = `「${detail.group.name}」当前库共 ${detail.cardsTotal ?? cards.length} 张记录（本页展示当前 ${currentCards.length} 张、已撤下 ${withdrawnCards.length} 张），另有历史归档 ${detail.cardsArchivedTotal ?? 0} 条。署名仅为登录用户名或匿名。`;
+    const cardArchiveBar = h('div', 'admin-actions');
+    cardArchiveBar.append(actionButton(`查看已归档贺卡（${detail.cardsArchivedTotal ?? 0} 条）`, () => openArchive('cards')));
     cardsList.append(
       buildSection('当前贺卡', currentCards, deleted ? '该分组没有未撤下的贺卡。' : '当前没有展示中的贺卡。'),
       buildSection('已撤下贺卡（历史保留）', withdrawnCards, '暂无已撤下的贺卡。'),
       buildPager(cardsOffset, detail.cardsTotal ?? cards.length, cards.length, (next) => { cardsOffset = next; loadData(); }),
+      cardArchiveBar,
     );
   }
 
@@ -889,7 +917,7 @@ export function createAdminPanel({
     auditDesc.textContent = `「${detail.group.name}」符合筛选的操作记录共 ${auditTotal} 条（服务端分页返回），按时间倒序排列。会话指纹仅显示前 12 位用于核对。`;
     const filterLabel = h('label', 'admin-label', '按类型筛选');
     const select = h('select', 'admin-input');
-    for (const [value, label] of [['', '全部类型'], ['card_create', '投递贺卡'], ['card_delete', '撤下贺卡'], ['phone_bind', '绑定/换绑手机号'], ['phone_unbind', '管理员解绑手机号'], ['password_reset_sms', '短信找回重置密码'], ['password_reset', '管理员重置密码'], ['group_create', '创建分组'], ['user_delete', '删除账号']]) {
+    for (const [value, label] of [['', '全部类型'], ['card_create', '投递贺卡'], ['card_delete', '撤下贺卡'], ['phone_bind', '绑定/换绑手机号'], ['phone_unbind', '管理员解绑手机号'], ['password_reset_sms', '短信找回重置密码'], ['password_reset', '管理员重置密码'], ['login_success', '密码登录'], ['mfa_success', '动态验证登录'], ['group_create', '创建分组'], ['user_delete', '删除账号']]) {
       const option = h('option', '', label);
       option.value = value;
       select.append(option);
@@ -898,7 +926,9 @@ export function createAdminPanel({
     select.disabled = loading;
     select.addEventListener('change', () => { auditEventFilter = select.value; auditOffset = 0; loadData(); });
     filterLabel.append(select);
-    auditList.append(filterLabel);
+    const auditBar = h('div', 'admin-actions');
+    auditBar.append(filterLabel, actionButton(`查看审计归档（${detail.auditArchivedTotal ?? 0} 条）`, () => openArchive('audit')));
+    auditList.append(auditBar);
     if (!entries.length) {
       auditList.append(h('div', 'admin-empty', '没有符合当前筛选的操作记录。'), buildPager(auditOffset, auditTotal, 0, (next) => { auditOffset = next; loadData(); }));
       return;
@@ -922,6 +952,8 @@ export function createAdminPanel({
       }
       if (entry.challengeId) meta.append(metaField('挑战 ID', String(entry.challengeId)));
       if (entry.providerMessageId) meta.append(metaField('服务商消息 ID', String(entry.providerMessageId)));
+      if (entry.authMethod) meta.append(metaField('登录方式', entry.authMethod === 'totp' ? 'TOTP 动态码' : entry.authMethod === 'recovery_code' ? '一次性恢复码' : '密码'));
+      if (entry.userAgent) meta.append(metaField('User-Agent', String(entry.userAgent)));
       meta.append(metaField('时间', formatTime(entry.at)));
       if (entry.sessionHash) meta.append(metaField('会话指纹', shortHash(entry.sessionHash)));
       if (entry.ip) meta.append(metaField('来源 IP', entry.ip));
@@ -939,9 +971,10 @@ export function createAdminPanel({
       return;
     }
     const invitations = Array.isArray(detail.invitations) ? detail.invitations : [];
-    invitesDesc.textContent = `「${detail.group.name}」共 ${invitations.length} 条已使用的邀请记录。`;
+    const invitationsTotal = detail.invitationsTotal ?? invitations.length;
+    invitesDesc.textContent = `「${detail.group.name}」共 ${invitationsTotal} 条已使用的邀请记录（按使用时间倒序分页）。`;
     if (!invitations.length) {
-      invitesList.append(h('div', 'admin-empty', '本组还没有已使用的邀请记录。'));
+      invitesList.append(h('div', 'admin-empty', '没有更多邀请记录。'), buildPager(invitationsOffset, invitationsTotal, 0, (next) => { invitationsOffset = next; loadData(); }));
       return;
     }
     invitations.forEach((invitation) => {
@@ -955,6 +988,92 @@ export function createAdminPanel({
       item.append(meta);
       invitesList.append(item);
     });
+    invitesList.append(buildPager(invitationsOffset, invitationsTotal, invitations.length, (next) => { invitationsOffset = next; loadData(); }));
+  }
+
+  async function openArchive(type, cursor = '', cursorStack = []) {
+    if (!selectedGroupId || typeof session?.listAdminArchive !== 'function') return;
+    const seq = ++archiveSeq;
+    archiveState = { type, items: [], total: 0, nextCursor: null, cursor, cursorStack, loading: true, error: '' };
+    renderArchivePanel();
+    try {
+      const page = await session.listAdminArchive(selectedGroupId, { type, cursor, limit: 50 });
+      if (seq !== archiveSeq || !archiveState) return;
+      archiveState = {
+        type,
+        items: Array.isArray(page.items) ? page.items : [],
+        total: Number(page.total ?? 0),
+        nextCursor: typeof page.nextCursor === 'string' ? page.nextCursor : null,
+        cursor,
+        cursorStack,
+        loading: false,
+        error: '',
+      };
+    } catch (error) {
+      if (seq !== archiveSeq || !archiveState) return;
+      archiveState.loading = false;
+      archiveState.error = error.message || '加载历史归档失败';
+    }
+    renderArchivePanel();
+  }
+
+  function closeArchive() {
+    archiveSeq += 1;
+    archiveState = null;
+    archivePanel.hidden = true;
+    archiveList.replaceChildren();
+  }
+
+  function renderArchivePanel() {
+    if (!archiveState) { archivePanel.hidden = true; return; }
+    archivePanel.hidden = false;
+    archiveList.replaceChildren();
+    archiveTitle.textContent = archiveState.type === 'cards' ? '已归档贺卡（更早的历史）' : '已归档审计记录';
+    archiveDesc.textContent = archiveState.loading ? '正在加载历史归档…'
+      : archiveState.error || `本组共 ${archiveState.total} 条归档记录，当前显示第 ${archiveState.items.length ? archiveState.cursorStack.length * 50 + 1 : 0}–${archiveState.cursorStack.length * 50 + archiveState.items.length} 条（每页 50 条，游标分页）。`;
+    for (const entry of archiveState.items) {
+      const item = h('article', 'admin-item');
+      const meta = h('dl', 'admin-meta');
+      if (archiveState.type === 'cards') {
+        item.append(h('h3', 'admin-item-title', entry.subject || '（无主题）'), meta);
+        meta.append(
+          metaField('收信人', entry.recipient || '—'),
+          metaField('署名快照', entry.authorAccount?.name || entry.authorName || '匿名/未知'),
+          metaField('贺卡 ID', String(entry.id)),
+          metaField('投递时间', formatTime(entry.createdAt)),
+          ...(entry.deletedAt ? [metaField('撤下时间', formatTime(entry.deletedAt))] : []),
+          ...(entry.createdIp ? [metaField('来源 IP', entry.createdIp)] : []),
+        );
+      } else {
+        item.append(h('h3', 'admin-item-title', AUDIT_EVENT_LABELS[entry.event] || entry.event || '其他操作'), meta);
+        meta.append(
+          metaField('操作者', accountLabel(entry.actorName, entry.actorUserId)),
+          ...(entry.targetUserId || entry.targetUserName ? [metaField('目标账号', accountLabel(entry.targetUserName, entry.targetUserId))] : []),
+          metaField('时间', formatTime(entry.at)),
+          ...(entry.ip ? [metaField('来源 IP', entry.ip)] : []),
+          ...(entry.sessionHash ? [metaField('会话指纹', shortHash(entry.sessionHash))] : []),
+          ...(entry.oldPhoneMasked || entry.newPhoneMasked ? [metaField('手机号变更', `${entry.oldPhoneMasked || '未绑定'} → ${entry.newPhoneMasked || '已解绑'}`)] : []),
+        );
+      }
+      item.append(meta);
+      archiveList.append(item);
+    }
+    if (!archiveState.items.length && !archiveState.loading && !archiveState.error) {
+      archiveList.append(h('div', 'admin-empty', archiveState.cursorStack.length ? '本页已无更多归档记录，可点上一页返回。' : '本组暂无更早的历史归档。'));
+    }
+    const nav = h('div', 'admin-actions');
+    const prev = actionButton('上一页', () => {
+      const stack = archiveState.cursorStack.slice(0, -1);
+      const prevCursor = archiveState.cursorStack[archiveState.cursorStack.length - 1] || '';
+      openArchive(archiveState.type, prevCursor, stack);
+    });
+    prev.disabled = archiveState.loading || !archiveState.cursorStack.length;
+    const next = actionButton('下一页', () => {
+      openArchive(archiveState.type, archiveState.nextCursor || '', [...archiveState.cursorStack, archiveState.cursor]);
+    });
+    next.disabled = archiveState.loading || !archiveState.nextCursor;
+    nav.append(prev, next);
+    archiveList.append(nav);
   }
 
   function renderAll() {
@@ -964,9 +1083,13 @@ export function createAdminPanel({
     renderCards();
     renderInvitations();
     renderAudit();
+    renderArchivePanel();
   }
 
+  q('[data-admin-archive-close]').addEventListener('click', () => closeArchive());
+
   function clearDynamicDom() {
+    closeArchive();
     [groupList, membersList, cardsList, invitesList, auditList, inviteResult].forEach((node) => node.replaceChildren());
     inviteResult.hidden = true;
     groupSelect.replaceChildren();
@@ -1004,6 +1127,7 @@ export function createAdminPanel({
         selectedGroupId = nextId;
         cardsOffset = 0;
         auditOffset = 0;
+        invitationsOffset = 0;
         rotatedInvite = null;
       }
       renderGroupOptions();
@@ -1020,7 +1144,7 @@ export function createAdminPanel({
       renderAll();
       setStatus(loadStatus, `正在加载「${groupNameOf(selectedGroupId)}」的详情…`);
       const rawDetail = typeof session?.readAdminGroup === 'function'
-        ? await session.readAdminGroup(selectedGroupId, { cardsOffset, auditOffset, auditEvent: auditEventFilter }) : null;
+        ? await session.readAdminGroup(selectedGroupId, { cardsOffset, auditOffset, auditEvent: auditEventFilter, invitationsOffset }) : null;
       if (!isAlive(seq)) return;
       detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : { group: { id: selectedGroupId, name: selectedGroupId }, members: [], cards: [], invitations: [], audit: [] };
       loading = false;
@@ -1040,6 +1164,8 @@ export function createAdminPanel({
     selectedGroupId = groupId;
     cardsOffset = 0;
     auditOffset = 0;
+    invitationsOffset = 0;
+    closeArchive();
     loadSeq += 1;
     rotatedInvite = null;
     detail = null;
@@ -1090,6 +1216,7 @@ export function createAdminPanel({
 
   function setTab(tab, moveFocus = false) {
     if (!TABS.some(([key]) => key === tab)) return;
+    closeArchive();
     activeTab = tab;
     overlay.querySelectorAll('[data-admin-tab]').forEach((button) => {
       const selected = button.dataset.adminTab === tab;
