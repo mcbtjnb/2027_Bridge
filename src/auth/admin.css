@@ -274,8 +274,10 @@
   gap: 8px 18px;
   margin: 0 0 12px;
 }
-.admin-meta dt { color: var(--admin-faint); font-size: 11px; }
-.admin-meta dd { margin: 2px 0 0; color: #d4e4ea; font-size: 13px; overflow-wrap: anywhere; }
+.admin-meta-field { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.admin-meta dt { flex: none; color: var(--admin-faint); font-size: 11px; white-space: nowrap; }
+.admin-meta dt::after { content: "："; }
+.admin-meta dd { min-width: 0; margin: 0; color: #d4e4ea; font-size: 13px; overflow-wrap: anywhere; }
 .admin-invite-meta { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 
 .admin-actions { display: flex; flex-wrap: wrap; gap: 8px; }

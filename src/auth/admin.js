@@ -17,6 +17,12 @@ function h(tag, className = '', text = '') {
   return node;
 }
 
+function metaField(label, value) {
+  const field = h('div', 'admin-meta-field');
+  field.append(h('dt', '', label), h('dd', '', value));
+  return field;
+}
+
 function focusNode(node) {
   if (!node || typeof node.focus !== 'function') return;
   try { node.focus({ preventScroll: true }); } catch { node.focus(); }
@@ -402,8 +408,8 @@ export function createAdminPanel({
       if (group.id === selectedGroupId) head.append(h('span', 'admin-badge admin-badge-accent', '当前管理'));
       const meta = h('dl', 'admin-meta');
       meta.append(
-        h('dt', '', '成员数'), h('dd', '', String(group.memberCount ?? '—')),
-        h('dt', '', '贺卡数'), h('dd', '', String(group.cardCount ?? '—')),
+        metaField('成员数', String(group.memberCount ?? '—')),
+        metaField('贺卡数', String(group.cardCount ?? '—')),
       );
       const actions = h('div', 'admin-actions');
       const selectBtn = actionButton(group.id === selectedGroupId ? '正在管理此分组' : '选择管理', () => {
@@ -506,9 +512,9 @@ export function createAdminPanel({
       );
       const meta = h('dl', 'admin-meta');
       meta.append(
-        h('dt', '', '默认分组'), h('dd', '', groupNameOf(member.defaultGroupId)),
-        h('dt', '', '所属分组数'), h('dd', '', `${member.membershipCount ?? '—'} 个`),
-        h('dt', '', '注册时间'), h('dd', '', member.createdAt ? formatTime(member.createdAt) : '—'),
+        metaField('默认分组', groupNameOf(member.defaultGroupId)),
+        metaField('所属分组数', `${member.membershipCount ?? '—'} 个`),
+        metaField('注册时间', member.createdAt ? formatTime(member.createdAt) : '—'),
       );
       item.append(head, meta);
 
@@ -650,11 +656,11 @@ export function createAdminPanel({
         authorText = '账号已移除或作者信息不可用';
       }
       meta.append(
-        h('dt', '', '收信人'), h('dd', '', card.recipient || '—'),
-        h('dt', '', '署名'), h('dd', '', card.anonymous ? '匿名（未公开署名）' : (card.authorName || '未署名')),
-        h('dt', '', '作者账号'), h('dd', '', authorText),
-        h('dt', '', '投递时间'), h('dd', '', formatTime(card.createdAt)),
-        h('dt', '', '信纸'), h('dd', '', [card.paper?.colorName, card.paper?.patternName].filter(Boolean).join(' · ') || '—'),
+        metaField('收信人', card.recipient || '—'),
+        metaField('署名', card.anonymous ? '匿名（未公开署名）' : (card.authorName || '未署名')),
+        metaField('作者账号', authorText),
+        metaField('投递时间', formatTime(card.createdAt)),
+        metaField('信纸', [card.paper?.colorName, card.paper?.patternName].filter(Boolean).join(' · ') || '—'),
       );
       const body = h('p', 'admin-card-body', card.body || '');
       const actions = h('div', 'admin-actions');
@@ -697,9 +703,9 @@ export function createAdminPanel({
       const item = h('article', 'admin-item');
       const meta = h('dl', 'admin-meta admin-invite-meta');
       meta.append(
-        h('dt', '', '邀请人'), h('dd', '', invitation.inviterName || '—'),
-        h('dt', '', '被邀请人'), h('dd', '', invitation.inviteeName || '—'),
-        h('dt', '', '使用时间'), h('dd', '', formatTime(invitation.usedAt)),
+        metaField('邀请人', invitation.inviterName || '—'),
+        metaField('被邀请人', invitation.inviteeName || '—'),
+        metaField('使用时间', formatTime(invitation.usedAt)),
       );
       item.append(meta);
       invitesList.append(item);
