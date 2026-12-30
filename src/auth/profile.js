@@ -604,6 +604,8 @@ export function createProfileCenter({
       totpPending = null;
       totpRecovery = result.recoveryCodes;
       totpEnableForm.reset();
+      totpEnableForm.querySelector('[data-totp-qr]').removeAttribute('src');
+      totpEnableForm.querySelector('[data-totp-secret]').textContent = '';
       setSession(result.session);
       totpRecoveryBox.querySelector('[data-totp-recovery-codes]').textContent = result.recoveryCodes.join('\n');
       renderTotp();

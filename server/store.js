@@ -222,10 +222,10 @@ function checkGroups(groups, legacy) {
   const groupIds = new Set();
   const groupNames = new Set();
   for (const group of groups) {
-    if (!isObject(group) || typeof group.id !== 'string' || !group.id ||
+    if (!isObject(group) || typeof group.id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(group.id) ||
         typeof group.normalizedName !== 'string' ||
         group.normalizedName !== normalizeName(String(group.name || '')) ||
-        typeof group.name !== 'string' || group.name.trim().length < 1 || group.name.trim().length > 32 ||
+        !isValidGroupName(group.name) ||
         !isValidTimestamp(group.createdAt)) {
       throw new Error('存在格式错误或时间戳无效的分组记录');
     }
@@ -252,7 +252,7 @@ function checkUsers(users, groupIds, version) {
   const inviteCodes = new Set();
   const phoneHashes = new Set();
   for (const user of users) {
-    if (!isObject(user) || typeof user.id !== 'string' || !user.id ||
+    if (!isObject(user) || typeof user.id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(user.id) ||
         typeof user.groupId !== 'string' || !groupIds.has(user.groupId) ||
         !isValidDisplayName(user.name) || !isValidTimestamp(user.createdAt) || userIds.has(user.id)) {
       throw new Error('存在格式错误、名称无效或时间戳无效的用户记录');
@@ -576,7 +576,7 @@ function validateV4(data) {
   }
   checkIdempotency(data.idempotency, groupIds, usersById, cardsByKey);
   if (data.auditLog) checkAuditLog(data.auditLog);
-  if (data.smsLog !== undefined && (!Array.isArray(data.smsLog) || data.smsLog.length > 6000 || !data.smsLog.every(isValidSmsLogEntry))) {
+  if (data.smsLog !== undefined && (!Array.isArray(data.smsLog) || data.smsLog.length > 8000 || !data.smsLog.every(isValidSmsLogEntry))) {
     throw new Error('短信安全计数记录无效');
   }
   if (data.smsChallenges !== undefined && (!Array.isArray(data.smsChallenges) || data.smsChallenges.length > 2500 || !data.smsChallenges.every(isValidSmsChallenge))) {

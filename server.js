@@ -34,7 +34,7 @@ import {
   hashPhone, hashIp, decryptPhone, samePhoneHash,
   checkSmsSendRate, suffixCheckLocked, consumeSmsGuard, isValidSmsCode, isValidPhoneSuffix, checkPhoneSuffix,
   recordPhoneChange, SMS_RESEND_INTERVAL_SECONDS, SMS_VALID_MINUTES, SMS_CHECK_MAX_ATTEMPTS,
-  dailySmsLimit, dailyNonResetLimit, smsDayStart,
+  dailySmsLimit, dailyNonResetLimit, smsDayStart, ipRateKey,
 } from './server/sms.js';
 
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1003,8 +1003,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
   let activeScrypt = 0;
   const scryptQueue = [];
 
-  const ipKey = (req, scope) => `${scope}:ip:${clientIp(req)}`;
-  const nameKey = (req, name, scope) => `${scope}:name:${clientIp(req)}:${normalizeName(name)}`;
+  const ipKey = (req, scope) => `${scope}:ip:${ipRateKey(clientIp(req))}`;
+  const nameKey = (req, name, scope) => `${scope}:name:${ipRateKey(clientIp(req))}:${normalizeName(name)}`;
   const tokenKey = (tokenHash, scope) => `${scope}:token:${tokenHash}`;
   const consumeIp = (req, scope, limit = 30) => authLimiter.consume(ipKey(req, scope), limit, 60_000);
   const consumeWrite = (req, tokenHash, scope, limit = 20) => {
@@ -1345,6 +1345,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const logId = randomUUID();
               const challengeSessionHash = auth && purpose !== 'reset' ? auth.tokenHash : undefined;
               if (!Array.isArray(draft.smsChallenges)) draft.smsChallenges = [];
+              const supersededIds = draft.smsChallenges
+                .filter((item) => !item.consumed && item.purpose === purpose && samePhoneHash(item.phoneHash, phoneHash))
+                .map((item) => item.id);
               invalidateChallenges(draft, (item) => item.purpose === purpose && samePhoneHash(item.phoneHash, phoneHash));
               draft.smsChallenges.push({
                 id: challengeId, purpose, phoneHash,
@@ -1364,6 +1367,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const todaySends = draft.smsLog.filter((item) => item.type === 'send' && item.t >= dayStart);
               return {
                 challengeId, logId, phone, maskedPhone: maskPhone(phone), userId: challengeUserId, purpose,
+                supersededIds,
                 dailyCount: todaySends.length,
                 nonResetCount: purpose === 'reset' ? 0 : todaySends.filter((item) => item.purpose !== 'reset').length,
               };
@@ -1376,6 +1380,13 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               await mutate(context, (draft) => {
                 draft.smsLog = (draft.smsLog || []).filter((item) => item.id !== reserved.logId);
                 draft.smsChallenges = (draft.smsChallenges || []).filter((item) => item.id !== reserved.challengeId);
+                const nowMs = Date.now();
+                for (const ch of draft.smsChallenges) {
+                  if (reserved.supersededIds.includes(ch.id) && ch.expiresAt > nowMs) {
+                    ch.consumed = false;
+                    delete ch.consumedAt;
+                  }
+                }
                 return null;
               }).catch((rollbackError) => console.error(`[sms] 预占回滚失败：${rollbackError.message}`));
               throw error;
@@ -1585,7 +1596,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   draft.sessions = draft.sessions.filter((session) => session.tokenHash !== tokenHash);
                   const created = createSession(draft, user, groupId);
                   const authMethod = user.totp ? (/^\d{6}$/.test(String(input.code || '').trim()) ? 'totp' : 'recovery_code') : 'password';
-                  appendAudit(draft, 'mfa_success', user, {
+                  appendAudit(draft, user.totp ? 'mfa_success' : 'login_success', user, {
                     group: activeGroup(draft, created.groupId), sessionHash: sha256(created.token),
                     ip: clientIp(req), authMethod, userAgent: userAgentOf(req),
                   });
@@ -1593,7 +1604,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 });
                 if (!outcome.valid) throw new HttpError(403, 'TOTP_INVALID', '动态码或恢复码错误');
                 clearAuthFailures(req);
-                securityLog('login', 'mfa_success', req, outcome.userId, { sessionHash: sha256(outcome.token), authMethod: outcome.authMethod });
+                securityLog('login', outcome.authMethod === 'password' ? 'success' : 'mfa_success', req, outcome.userId, { sessionHash: sha256(outcome.token), authMethod: outcome.authMethod });
                 sendJson(res, 200, { token: outcome.token, ...sessionPayload(store.state, outcome.userId, outcome.groupId) });
                 return;
               }

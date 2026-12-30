@@ -31,7 +31,6 @@ const PHONE_PATTERN = /^1[3-9]\d{9}$/;
 const MASKED_PHONE_PATTERN = /^\d{3}\*{4}\d{4}$/;
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
 const PHONE_ACTIONS = ['bind', 'rebind', 'admin_unbind'];
-const SMS_LOG_MAX = 5000;
 const SMS_LOG_TTL_MS = 48 * 60 * 60 * 1000;
 const SMS_CHALLENGE_MAX = 2000;
 const PHONE_CHECK_WINDOW_MS = 15 * 60 * 1000;
@@ -59,8 +58,43 @@ export function hashPhone(phone) {
   return createHmac('sha256', keyMaterial('bridge-phone-hash-v1')).update(normalizePhone(phone)).digest('hex');
 }
 
+export function ipRateKey(rawIp) {
+  let ip = String(rawIp || 'unknown').trim();
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1);
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+  const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.exec(ip);
+  if (mapped) return mapped[1];
+  if (!ip.includes(':')) return ip;
+  const parts = ip.split('::');
+  if (parts.length > 2) return ip;
+  const expand = (segment) => {
+    if (!segment) return [];
+    const out = [];
+    for (const group of segment.split(':')) {
+      if (group.includes('.')) {
+        const octets = group.split('.').map(Number);
+        if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+        out.push(((octets[0] << 8) | octets[1]).toString(16), ((octets[2] << 8) | octets[3]).toString(16));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(group)) return null;
+        out.push(Number.parseInt(group, 16).toString(16));
+      }
+    }
+    return out;
+  };
+  const head = expand(parts[0]);
+  const tail = parts.length === 2 ? expand(parts[1]) : [];
+  if (!head || !tail || (parts.length === 2 && head.length + tail.length > 7)) return ip;
+  const groups = parts.length === 2
+    ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail]
+    : head;
+  if (groups.length !== 8) return ip;
+  return `${groups.slice(0, 4).join(':')}::/64`;
+}
+
 export function hashIp(ip) {
-  return createHmac('sha256', keyMaterial('bridge-sms-ip-hash-v1')).update(String(ip || 'unknown')).digest('hex');
+  return createHmac('sha256', keyMaterial('bridge-sms-ip-hash-v1')).update(ipRateKey(ip)).digest('hex');
 }
 
 export function encryptPhone(phone) {
@@ -89,9 +123,14 @@ const isOptHash = (value) => value === undefined || (typeof value === 'string' &
 export function pruneSmsLog(state) {
   const now = Date.now();
   const cutoff = now - SMS_LOG_TTL_MS;
+  const guardCutoff = now - PHONE_CHECK_WINDOW_MS;
   const list = Array.isArray(state.smsLog) ? state.smsLog : [];
-  state.smsLog = list.filter((item) => item && Number.isFinite(item.t) && item.t >= cutoff &&
-    (item.type === 'send' || item.type === 'attempt' || item.type === 'guard')).slice(-SMS_LOG_MAX);
+  const valid = (item) => item && Number.isFinite(item.t) && item.t > 0;
+  const sendCap = Math.min(5000, Math.max(1000, dailySmsLimit() * 3));
+  const sends = list.filter((item) => valid(item) && item.type === 'send' && item.t >= cutoff).slice(-sendCap);
+  const attempts = list.filter((item) => valid(item) && item.type === 'attempt' && item.t >= cutoff).slice(-1500);
+  const guards = list.filter((item) => valid(item) && item.type === 'guard' && item.t >= guardCutoff).slice(-500);
+  state.smsLog = [...sends, ...attempts, ...guards];
   const challenges = Array.isArray(state.smsChallenges) ? state.smsChallenges : [];
   state.smsChallenges = challenges.filter((item) => item && Number.isFinite(item.createdAt) &&
     item.expiresAt > now - 10 * 60 * 1000 &&
@@ -231,8 +270,9 @@ export function consumeSmsGuard(state, { ipHash }) {
     return hits.length >= limit ? Math.max(1, Math.ceil((hits[0].t + windowMs - now) / 1000)) : 0;
   };
   const retryAfter = hitInfo(60_000, 10) || hitInfo(900_000, 40);
+  if (retryAfter) return { status: 429, code: 'RATE_LIMITED', message: '操作过于频繁，请稍后再试', retryAfter };
   state.smsLog.push({ id: randomUUID(), t: now, type: 'guard', ipHash });
-  return retryAfter ? { status: 429, code: 'RATE_LIMITED', message: '操作过于频繁，请稍后再试', retryAfter } : null;
+  return null;
 }
 
 let clients = null;

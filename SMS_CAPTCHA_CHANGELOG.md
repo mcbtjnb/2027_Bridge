@@ -181,3 +181,32 @@
 - **持久化登录与会话审计链**：`appendAudit`、`invalidateChallenges` 抽至纯函数模块 `server/stateOps.js` 供服务端与 CLI 共用。新增持久审计事件 `login_success`、`mfa_success`（区分 `authMethod: password|totp|recovery_code`）、`logout`、`password_change`、`totp_enable`、`totp_disable`、`group_switch`、`user_add`、`role_grant`，记录 `sessionHash`（与卡片 `createdSessionHash` 同一哈希）、IP、`userAgent`（去控制字符、最长 200）等；后台审计展示登录方式、User-Agent 与新中文标签。成功事件在创建/注销会话的同一事务内写入；溢出后同样进无损归档，卡片 → 会话哈希 → 登录 → 退出全链路长期可查。**失败登录刻意不逐条写 `auditLog`**（避免暴力破解每次触发全局锁+整行快照写放大），继续走 stdout `securityLog`（已补 `userAgent`）与跨实例 `bridge_rate_windows` 限速。
 - **CLI 与运维函数一致性**：`scripts/users.js` 的 `add`/`password`/`remove` 写入审计（操作者 `CLI运维`），`password`/`remove` 作废目标未完成短信挑战，`remove` 补写 `authorAccount` 署名快照（此前 CLI 删号匿名卡丢 `userId` 后不可溯）。`scripts/admin-handler.js` 的 `create-user`/`grant-admin` 写入 `user_add`/`role_grant` 审计。修复 `scripts/admin-fc.js` 打包缺文件 bug：原先只拷 `server/store.js`，未拷 `store.js` 依赖的 `sms.js` 与新模块，现改为复制整个 `server/` 目录。
 - **开发入口与 CI**：新增 `index.dev.html`，`vite.config.js` 仅在 `command === 'serve'` 时把 `/` 映射到它，`scripts/dev.js` 显式传 `MAINTENANCE_MODE=false`，`npm run dev` 恢复完整应用开发（生产 `index.html` 维护页不动）。新增可重复执行的 `scripts/test-security.mjs` 与 `npm test`（本地起随机端口 mock 阿里云上游、临时数据目录、测试后清理并显式退出，不触网不触库）；`.github/workflows/pages.yml` 新增 `test` job（语法检查、`npm run test`、`npm audit --omit=dev`）作为 `build`/`deploy` 前置门禁，并将所有 `actions/*` 固定到当前 tag 对应的 commit SHA。
+
+## 10. 上线前 4 路并行子代理预审及复核修复记录
+
+用 4 个只读子代理分别核查了「后端鉴权与存储事务」「短信/challenge 状态机与预算」「前端契约/CSS/CSP/构建」「CLI/CI/线上配置/撤维护 runbook」，随后主代理实测复核并修复了以下问题（全程保持维护模式开启）：
+
+- **`guard` 日志挤掉 `send` 预算记录（子代理实测复现并阻断，已修）**：原 `pruneSmsLog` 将 `send`/`attempt`/`guard` 混在一起 `.slice(-5000)`，未认证 `/api/password/reset` 每次写 `guard` 且超限时也继续追加，批量源 IP 刷满 5000 条会把当天 `send` 记录裁掉，导致 60 秒重发、单号日限和日预算失忆。修复：
+  - `pruneSmsLog` 按类型独立裁剪：`send` 按 48h TTL + 独立额度保护（上限 `min(5000, max(1000, 3×SMS_DAILY_LIMIT))`，远大于 48 小时正常发送量，绝不被非 `send` 行挤掉）；`attempt` 独立上限 1500；`guard` 仅保留最近 15 分钟窗口内最多 500 行。`validateV4` 的 `smsLog` 总条数上限相应调为 8000。
+  - `consumeSmsGuard` 在已超限时直接返回 429，**不再追加新 `guard` 行**。
+  - 新增 `ipRateKey()`：IPv6 规范展开后按 `/64` 段聚合（含 `::` 与内嵌 IPv4 尾），IPv4-mapped IPv6 归一化为 IPv4；`hashIp`（持久 `send`/`guard`/`suffix` 哈希桶）和内存 `ipKey`/`nameKey` 统一使用它，防止单台机器在 `/64` 内轮换源地址绕过限流；审计中的 `ip` 字段仍保留精确原始 IP 便于溯源。已用回归测试验证 6000 条 guard 后 60s 限频仍触发。
+- **重发失败恢复被顶掉的旧 challenge（子代理复现，已修）**：`/api/sms/send` 预占记录 `supersededIds`，若服务商拒绝发码触发回滚，除删除预占日志与新 challenge 外，把仍在有效期内的旧 challenge 恢复为 `consumed=false`（并移除 `consumedAt`），避免重发失败反而让已收到的旧验证码作废。已用回归测试验证失败重发后原验证码仍能成功重置密码。
+- **桌面端短信自助找回按钮超屏不可达 + QQ 文案被覆盖（子代理 Chromium 复现，已修并用真实 Chrome CDP 复测通过）**：
+  - 原桌面 `.auth-panel` 为 `overflow: hidden` 且表单绝对定位，展开短信找回后提交按钮在 1080p/900p 下超出视口且滚轮滚不动。先改为给滚动面板自身铺白色背景与流式布局（`:has()` 选择器），并对展开找回表单压缩二维码高度（`max-height: clamp(90px, 12vh, 135px)`）与字段行距：1920×1080、1440×900 实测按钮无需滚动即在白底内完整可见（1440×900 按钮底 869 < 面板底 886）；1366×768、1366×650 在白色滚动面板内鼠标滚轮可平滑到达按钮（无跑出白底外问题）。注册按钮在低高度桌面也同步修正紧凑行距与可滚性。
+  - 修复原有的 QQ 联系行 `<p class="auth-recovery-contact">` 兼任 `data-description` 被聚焦提示覆盖成「用于登录」的问题：拆成独立的 `<div class="auth-description-wrap">` 动态提示/报错区，QQ 联系行永久保留；补充 `phoneSuffix` 的聚焦说明文案。
+  - 全部 8 组（4 种桌面视口 × 找回/注册）经无头 Chrome CDP 真实滚轮事件与截图验证 PASS。
+- **后台归档分页按钮 `disabled` 被 `syncBusy()` 覆盖（已修）**：归档视图「上一页/下一页」改用不带 `data-admin-action` 的普通按钮，且点击处理器内部二次判断边界状态，不再受全局 `actionPending` 状态重置影响，末页不会因刷新窗口期误点回到第 1 页而错位。
+- **小项清理**：多分组但未启用 TOTP 的选组登录持久审计记为 `login_success`（而非 `mfa_success`），`securityLog` 同步修正；`checkGroups`/`checkUsers` 对组名采用 `isValidGroupName` 并校验组/用户 ID 匹配 `^[A-Za-z0-9-]{1,64}$`，使导入/迁移校验与审计、`cardCounters` 键格式一致（生产 UUID 与正常中文组名均满足）。
+- **运营子代理唯一未验证项已补查**：用本机 git 凭证对 GitHub API 做只读 GET，确认 Actions Variable `VITE_API_ORIGIN` 当前值精确为 `https://bridge-post-ifyqpqkzla.cn-hangzhou.fcapp.run`。运营子代理另已线上只读确认：FC 配置（Node 20、VPC、`TRUST_PROXY=1`、`ALLOWED_ORIGINS=https://mcbtjnb.github.io`、短信/验证码全部环境变量与本地 `~/.bridge-sms-secrets.json` 完全一致）、RDS `Running` 与 `bridge_app` 权限正常、Actions 固定 SHA 与官方 tag 当前 commit 一一相等、撤维护后 FC `MAINTENANCE_MODE=false` 不会被 `deploy-fc.js` 覆盖。
+
+## 11. 前端安全专项审查（HEAD `40f589e` 报告）处理记录
+
+- **采纳并已修**：
+  - **CSP `<meta>` 注入顺序**：原 Vite 插件 `injectTo: 'head'` 在产物中排在入口 `<script>`/`modulepreload`/样式表之后（meta CSP 对其前文资源不生效）。改为 `transformIndexHtml` 的 `{ order: 'post', handler }` 把 CSP `<meta>` 字符串直接插入 `<head>` 紧后面，保证为 `<head>` 内第一个元素；`scripts/test-security.mjs` 新增生产构建断言（`ok 14`）。
+  - **BroadcastChannel 不再传原始 token**：`session`/`group`/`logout` 广播消息不再携带 token，只发信号类型；接收端从 localStorage 读取共享 token 处理（logout 仅在本地 localStorage 已清空且无新 token 时执行退出，避免误杀刚在新标签登录的新会话），跨标签登出仍由浏览器原生 `storage` 事件携带旧值兜底。
+  - **TOTP 启用成功后清除隐藏 DOM 密钥残留**：`totpEnableForm` 提交成功分支补充清除二维码 `src`（`removeAttribute`）与密钥 `textContent`，与取消/退出路径行为一致；恢复码仍保留到用户点击「我已保存恢复码」或退出（防误关丢码）。
+- **判断为已知边界或不适用、未改**：
+  - 生产入口仍为维护页（刻意保持维护模式，撤维护时恢复根 `index.html` 并 push 触发 Pages 重新构建）。
+  - Bearer token 存 localStorage 的根因是前端在 GitHub Pages、后端在 FC `fcapp.run` 的跨源架构（不同源无法下发 Cookie），如需消除需独立自定义域名 + 同源反向代理/CDN。
+  - **不启用 SRI 固定哈希**：阿里云 `AliyunCaptcha.js` 在固定 URL 原地更新且无官方版本化 URL/固定 SRI，写死哈希会在供应商更新脚本时直接阻断所有短信发码；跨源 iframe 沙箱非官方 SDK 支持的接入形态。维持点击发码才懒加载 + 现有 CSP 白名单。
+  - GitHub Pages 不支持自定义响应头（`_headers` 被忽略）：保留首行 `frameGuard.js` 防嵌入缓解；若未来要 HTTP 级 `frame-ancestors`，可直接用支持 `_headers` 的 Cloudflare Pages 等托管现有构建产物（`public/_headers` 已就绪）。

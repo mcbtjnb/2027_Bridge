@@ -22,7 +22,7 @@ process.env.SMS_DAILY_LIMIT = '500';
 delete process.env.DB_HOST;
 delete process.env.ALLOWED_ORIGINS;
 
-const provider = { codes: new Map(), sends: [], checks: 0, configErrorCode: '999998' };
+const provider = { codes: new Map(), sends: [], checks: 0, configErrorCode: '999998', failNextSend: false };
 const mockServer = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const chunks = [];
@@ -42,6 +42,10 @@ const mockServer = http.createServer(async (req, res) => {
     return reply(200, { Code: 'Success', Result: { VerifyResult: q('CaptchaVerifyParam') === 'good-ticket', SceneId: q('SceneId') } });
   }
   if (action === 'SendSmsVerifyCode') {
+    if (provider.failNextSend) {
+      provider.failNextSend = false;
+      return reply(200, { Code: 'FREQUENCY_FAIL', Message: 'frequency fail', Success: false });
+    }
     const phone = q('PhoneNumber');
     const scheme = q('SchemeName');
     const code = String(provider.sends.length + 100001);
@@ -87,7 +91,7 @@ https.request = reroute;
 const { createApp, KNOWN_API_ROUTES } = await import(pathToFileURL(path.join(ROOT, 'server.js')).href);
 const storeMod = await import(pathToFileURL(path.join(ROOT, 'server/store.js')).href);
 const { hashPassword, generateInviteCode, normalizeName, sha256: storeSha256 } = storeMod;
-const { recordPhoneChange, makeHttpHelpers } = await import(pathToFileURL(path.join(ROOT, 'server/sms.js')).href);
+const { recordPhoneChange, makeHttpHelpers, pruneSmsLog, consumeSmsGuard, hashPhone, hashIp, checkSmsSendRate } = await import(pathToFileURL(path.join(ROOT, 'server/sms.js')).href);
 
 const dataDir = await mkdtemp(path.join(os.tmpdir(), 'bridge-regression-'));
 const app = await createApp({ apiOnly: true, dataDir });
@@ -318,6 +322,68 @@ try {
   assert.ok(groupAuditBefore >= 0);
   ok('本地 JSON 模式溢出审计写入 archive-audit.ndjson 无损归档，归档分页 API 与后台总数一致');
 
+  // Subagent audit regressions: guard flood cannot evict send quota rows; IPv6 /64 aggregation
+  const targetPhoneHash = hashPhone('13811112222');
+  const floodState = {
+    smsLog: [
+      { id: 'keep-send', t: Date.now(), type: 'send', purpose: 'reset', phoneHash: targetPhoneHash, ipHash: 'f'.repeat(64) },
+      ...Array.from({ length: 6000 }, (_, i) => ({ id: `g-${i}`, t: Date.now() - (i < 5500 ? 60_000 : 20 * 60_000), type: 'guard', ipHash: sha256(String(i)) })),
+    ],
+  };
+  pruneSmsLog(floodState);
+  assert.equal(floodState.smsLog.filter((x) => x.type === 'send').length, 1, 'send row survives 6000 guard rows pruning');
+  assert.ok(floodState.smsLog.filter((x) => x.type === 'guard').every((x) => Date.now() - x.t <= 15 * 60_000 + 5000), 'old guards pruned by 15m TTL');
+  assert.equal(floodState.smsLog.filter((x) => x.type === 'guard').length <= 500, true);
+  const rateAfterFlood = checkSmsSendRate(floodState, { phoneHash: targetPhoneHash, ipHash: hashIp('203.0.119.9'), purpose: 'reset' });
+  assert.equal(rateAfterFlood?.code, 'SMS_TOO_FREQUENT', '60s per-phone limit still enforced after guard flood');
+  const guardState = { smsLog: [] };
+  for (let i = 0; i < 10; i++) assert.equal(consumeSmsGuard(guardState, { ipHash: 'a'.repeat(64) }), null);
+  for (let i = 0; i < 10; i++) assert.equal(consumeSmsGuard(guardState, { ipHash: 'a'.repeat(64) })?.status, 429);
+  assert.equal(guardState.smsLog.length, 10, 'rejected guard attempts do not append extra guard rows');
+  assert.equal(hashIp('2001:db8:abcd:1234::1'), hashIp('2001:db8:abcd:1234:ffff::99'), 'IPv6 same /64 shares rate bucket');
+  assert.notEqual(hashIp('2001:db8:abcd:1234::1'), hashIp('2001:db8:abcd:1235::1'), 'different /64 has distinct bucket');
+  assert.equal(hashIp('1.2.3.4'), hashIp('::ffff:1.2.3.4'), 'IPv4-mapped IPv6 normalizes to IPv4');
+  assert.equal(hashIp('2001:db8::1'), hashIp('2001:0db8:0000:0000:0000:0000:0000:0001'), 'compressed and expanded IPv6 normalize equal');
+  ok('guard 洪水不再挤掉 send 频控/预算记录、超限时 guard 不追加，IPv6 按 /64 聚合计费限流桶');
+
+  // Failed resend restores superseded challenge so existing valid code still works
+  await app.store.mutate((draft) => {
+    for (const item of draft.smsLog) if (item.type === 'send') item.t -= 61_000;
+  });
+  const oldChallengeSend = await sendSms({ purpose: 'reset', displayName: phoneUser.name, phoneSuffix: '2222' });
+  const oldCodeValue = codeFor('bridge-reset', '13811112222');
+  await app.store.mutate((draft) => {
+    for (const item of draft.smsLog) if (item.type === 'send') item.t -= 61_000;
+  });
+  provider.failNextSend = true;
+  const failResend = await api('POST', '/api/sms/send', {
+    purpose: 'reset', displayName: phoneUser.name, phoneSuffix: '2222', captchaVerifyParam: 'good-ticket',
+  });
+  assert.equal(failResend.status, 429, `expected provider frequency fail 429, got ${failResend.status}`);
+  const resetWithRestored = await api('POST', '/api/password/reset', {
+    displayName: phoneUser.name, password: 'RestoredOld123', confirmPassword: 'RestoredOld123',
+    smsCode: oldCodeValue, challengeId: oldChallengeSend.challengeId,
+  });
+  assert.equal(resetWithRestored.status, 200, `restored challenge should accept original code: ${JSON.stringify(resetWithRestored.body)}`);
+  ok('重发被服务商拒绝回滚时恢复被顶掉的旧 challenge，原验证码仍可正常重置');
+
+  // Group-only preAuth selection (no TOTP) records login_success, not mfa_success
+  const group2 = { id: randomUUID(), name: '第二测试组', normalizedName: normalizeName('第二测试组'), createdAt: Date.now() };
+  const multiUser = await makeUser('多分组用户', 'MultiPass123');
+  await app.store.mutate((draft) => {
+    draft.groups.push(group2);
+    const u = draft.users.find((x) => x.id === multiUser.id);
+    u.memberships = [group.id, group2.id];
+  });
+  const step1 = await api('POST', '/api/session', { displayName: multiUser.name, password: 'MultiPass123' });
+  assert.equal(step1.body?.groupSelectionRequired, true, JSON.stringify(step1.body));
+  const step2 = await api('POST', '/api/session', { preAuthToken: step1.body.preAuthToken, groupId: group2.id });
+  assert.equal(step2.status, 200, JSON.stringify(step2.body));
+  const multiHash = sha256(step2.body.token);
+  assert.ok(app.store.state.auditLog.some((r) => r.event === 'login_success' && r.sessionHash === multiHash && r.authMethod === 'password'));
+  assert.ok(!app.store.state.auditLog.some((r) => r.event === 'mfa_success' && r.sessionHash === multiHash));
+  ok('多分组选组登录（无 TOTP）记录为 login_success 而非 mfa_success');
+
   // Prepare a user + pending SMS challenge + card for CLI tests after server shutdown
   const cliUser = await makeUser('命令行用户', 'CliPass123', '13577778888');
   const cliChallengeSend = await sendSms({ purpose: 'reset', displayName: cliUser.name, phoneSuffix: '8888' });
@@ -352,6 +418,31 @@ try {
   const fcScript = await readFile(path.join(ROOT, 'scripts/admin-fc.js'), 'utf8');
   assert.ok(fcScript.includes("path.join(ROOT_DIR, 'server'), path.join(staging, 'server')"), 'admin-fc.js copies full server directory');
   ok('admin-fc 打包脚本包含完整 server 目录（含 sms.js/stateOps.js）');
+
+  // CSP meta must be first in <head> before scripts/preloads/stylesheets (Vite build assertion)
+  const { build } = await import('vite');
+  const buildOut = path.join(os.tmpdir(), `bridge-csp-test-${Date.now()}`);
+  const prevApiEnv = process.env.VITE_API_ORIGIN;
+  process.env.VITE_API_ORIGIN = 'https://api.example.com';
+  try {
+    await build({
+      configFile: path.join(ROOT, 'vite.config.js'),
+      logLevel: 'silent',
+      build: { outDir: buildOut, emptyOutDir: true, rollupOptions: { input: path.join(ROOT, 'index.dev.html') } },
+    });
+    const html = await readFile(path.join(buildOut, 'index.dev.html'), 'utf8');
+    const headTagMatch = html.match(/<head[^>]*>/i);
+    assert.ok(headTagMatch, 'built HTML has <head>');
+    const afterHead = html.slice(html.indexOf(headTagMatch[0]) + headTagMatch[0].length).trimStart();
+    assert.ok(afterHead.startsWith('<meta http-equiv="Content-Security-Policy"'), `CSP meta must be first element in <head>, got: ${afterHead.slice(0, 120)}`);
+    assert.ok(html.includes('https://api.example.com'), 'CSP connect-src includes VITE_API_ORIGIN');
+    const entries = await (await import('node:fs/promises')).readdir(buildOut);
+    assert.ok(!entries.some((f) => f.endsWith('.map')), 'no source map emitted in production build');
+  } finally {
+    if (prevApiEnv === undefined) delete process.env.VITE_API_ORIGIN; else process.env.VITE_API_ORIGIN = prevApiEnv;
+    await rm(buildOut, { recursive: true, force: true });
+  }
+  ok('生产构建中 CSP meta 位于 <head> 内所有 script/link 标签之前且无 source map');
 
   console.log(`\n1..${passed}`);
   console.log(`ALL ${passed} security regression tests PASSED.`);

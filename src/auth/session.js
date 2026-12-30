@@ -172,7 +172,7 @@ export function createCardSession({
     if (shared) removeToken(expectedToken);
     emitCards([]);
     onStatus('anonymous');
-    if (notify && oldToken) broadcast({ type: 'logout', token: oldToken });
+    if (notify && oldToken) broadcast({ type: 'logout' });
   }
 
   function expire(expectedToken = token, expectedEpoch = epoch) {
@@ -281,7 +281,7 @@ export function createCardSession({
     token = sessionToken;
     if (token) {
       writeToken(token);
-      if (notify) broadcast({ type: 'session', token });
+      if (notify) broadcast({ type: 'session' });
     }
     onStatus('connecting', current);
     connectEvents();
@@ -294,7 +294,7 @@ export function createCardSession({
     if (typeof data.token === 'string' && data.token && data.token !== token) {
       token = data.token;
       writeToken(token);
-      broadcast({ type: 'session', token });
+      broadcast({ type: 'session' });
       connectEvents();
     }
     return next;
@@ -387,7 +387,7 @@ export function createCardSession({
 
   function applyGroupSession(data) {
     const next = applySession(data);
-    broadcast({ type: 'group', token });
+    broadcast({ type: 'group' });
     connectEvents();
     return next;
   }
@@ -658,9 +658,10 @@ export function createCardSession({
     try {
       channel = new BroadcastChannel('river-post-session-v1');
       channel.addEventListener('message', (event) => {
-        if (event.data?.type === 'session') void externalSession(event.data.token);
-        else if (event.data?.type === 'group') void externalGroup(event.data.token);
-        else if (event.data?.type === 'logout') externalLogout(event.data.token);
+        const sharedToken = readToken();
+        if (event.data?.type === 'session' && sharedToken) void externalSession(sharedToken);
+        else if (event.data?.type === 'group' && sharedToken) void externalGroup(sharedToken);
+        else if (event.data?.type === 'logout' && !sharedToken) externalLogout();
       });
     } catch { channel = null; }
   }

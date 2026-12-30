@@ -12,6 +12,7 @@ const DESCRIPTIONS = {
   inviteCode: '邀请码只能使用一次，注册后加入邀请人所在分组',
   phone: '手机号加密保存，用于找回密码，一个手机号限绑一个账号',
   smsCode: '6 位数字验证码，5 分钟内有效，重发后旧码失效',
+  phoneSuffix: '核对绑定手机号后四位，页面不会显示手机号任何一位',
   newPassword: '8–64 位，同时包含大写字母、小写字母和数字',
   confirmPassword: '再次输入设置的密码',
   totpCode: '输入 Authenticator 中的 6 位动态码，或一次性恢复码',
@@ -20,7 +21,7 @@ const DESCRIPTIONS = {
 const DEFAULT_DESCRIPTIONS = {
   login: DESCRIPTIONS.displayName,
   register: DESCRIPTIONS.inviteCode,
-  recovery: '请和网站管理员联系，QQ号：3550558896',
+  recovery: '自助找回仅限已绑定手机号的账号，优先推荐联系上方 QQ 管理员免费处理',
 };
 
 function focus(node) {
@@ -134,7 +135,7 @@ export function createAuthUI({
           <form class="auth-form auth-recovery-form" novalidate hidden>
             <h2 class="auth-mode-title">找回登录信息</h2>
             <p class="auth-recovery-priority">优先推荐 · 联系管理员找回（免费）</p>
-            <p class="auth-recovery-contact" data-description>请和网站管理员联系，QQ号：3550558896</p>
+            <p class="auth-recovery-contact">请和网站管理员联系，QQ号：3550558896</p>
             <img class="auth-recovery-image" src="${assetUrl('qq-contact.jpg')}" width="720" height="1306" loading="lazy" alt="网站管理员 QQ 3550558896 的二维码">
             <button class="auth-mode-switch" type="button" data-toggle-sms-recovery>不用 QQ？试试手机号短信自助找回（消耗短信）</button>
             <div class="auth-sms-recovery" data-sms-recovery-panel hidden>
@@ -160,10 +161,10 @@ export function createAuthUI({
               ${passwordField('newPassword', '新密码', 'new-password', true)}
               ${passwordField('confirmPassword', '确认新密码', 'new-password')}
               <div class="auth-password-rules" aria-label="密码要求">${PASSWORD_RULES.map((rule) => `<span data-recovery-rule="${rule.id}">${rule.label}</span>`).join('')}<span class="auth-password-suggestion">${PASSWORD_SUGGESTION}</span></div>
+              <div class="auth-description-wrap"><p class="auth-description" data-description>自助找回仅限已绑定手机号的账号，优先推荐联系上方 QQ 管理员免费处理</p><p class="auth-message" role="alert" aria-live="polite" hidden></p></div>
               <div class="auth-actions"><button class="auth-submit" type="submit" data-reset-submit><span class="auth-submit-copy"><strong data-reset-submit-label>验证并重置密码</strong></span></button></div>
             </div>
             <button class="auth-mode-switch" type="button" data-show-login>返回登录</button>
-            <p class="auth-message" role="alert" aria-live="polite" hidden></p>
           </form>
           <div class="auth-access-status" aria-live="polite"><p data-auth-status>正在检查登录状态</p></div>
         </section>

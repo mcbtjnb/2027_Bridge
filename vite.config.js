@@ -31,14 +31,14 @@ export default defineConfig(({ command, mode }) => {
       }] : []),
       {
       name: 'content-security-policy',
-      transformIndexHtml: () => [{
-        tag: 'meta',
-        attrs: {
-          'http-equiv': 'Content-Security-Policy',
-          content: `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self' https://o.alicdn.com https://g.alicdn.com https://x.alicdn.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://o.alicdn.com https://g.alicdn.com https://static-captcha.aliyuncs.com; font-src 'self' https://o.alicdn.com https://g.alicdn.com; connect-src 'self' ${apiOrigin} https://*.captcha-open.aliyuncs.com https://*.captcha-open-b.aliyuncs.com https://cloudauth-device.aliyuncs.com https://cn-shanghai.device.saf.aliyuncs.com https://cloudauth-device-dualstack.cn-shanghai.aliyuncs.com; worker-src 'self' blob:`,
+      transformIndexHtml: {
+        order: 'post',
+        handler(html) {
+          const csp = `default-src 'self'; base-uri 'self'; object-src 'none'; form-action 'self'; script-src 'self' https://o.alicdn.com https://g.alicdn.com https://x.alicdn.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://o.alicdn.com https://g.alicdn.com https://static-captcha.aliyuncs.com; font-src 'self' https://o.alicdn.com https://g.alicdn.com; connect-src 'self' ${apiOrigin} https://*.captcha-open.aliyuncs.com https://*.captcha-open-b.aliyuncs.com https://cloudauth-device.aliyuncs.com https://cn-shanghai.device.saf.aliyuncs.com https://cloudauth-device-dualstack.cn-shanghai.aliyuncs.com; worker-src 'self' blob:`;
+          const meta = `<meta http-equiv="Content-Security-Policy" content="${csp.replace(/"/g, '&quot;')}">`;
+          return html.replace(/<head[^>]*>/i, (open) => `${open}\n    ${meta}`);
         },
-        injectTo: 'head',
-      }],
+      },
       },
     ],
     server: {

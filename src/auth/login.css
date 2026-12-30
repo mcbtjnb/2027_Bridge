@@ -369,8 +369,16 @@
 .auth-suffix-prompt { margin: 4px 0 10px; color: var(--auth-ink); font-size: 13px; letter-spacing: .04em; }
 .auth-sms-recovery .auth-field { height: 44px; margin-bottom: 10px; }
 .auth-sms-recovery .auth-control { height: 44px; }
+@media (min-width: 721px) {
+  .auth-recovery-image { width: auto; max-height: clamp(110px, 20vh, 175px); }
+  .auth-sms-recovery .auth-field { height: 40px; margin-bottom: 8px; }
+  .auth-sms-recovery .auth-control { height: 40px; }
+}
 @media (min-width: 721px) and (max-height: 820px) {
   .auth-gate[data-mode="register"] .auth-access { top: 28%; }
+  .auth-gate[data-mode="recovery"] .auth-access { top: 26%; }
+  .auth-sms-recovery .auth-field { height: 38px; margin-bottom: 7px; }
+  .auth-sms-recovery .auth-control { height: 38px; }
   .auth-gate[data-mode="register"] .auth-mode-title { margin-bottom: 10px; }
   .auth-register-form .auth-field { height: 38px; margin-bottom: 7px; }
   .auth-register-form .auth-control { height: 38px; }
@@ -545,13 +553,50 @@
   .auth-gate[data-mode="recovery"] .auth-access { top: 28%; }
   .auth-recovery-image { width: 150px; }
   .auth-mode-title { margin-bottom: 12px; }
-  .auth-register-form .auth-field { height: 42px; margin-bottom: 9px; }
-  .auth-register-form .auth-control { height: 42px; }
+  .auth-register-form .auth-field { height: 38px; margin-bottom: 7px; }
+  .auth-register-form .auth-control { height: 38px; }
   .auth-register-form .auth-password-rules { margin-top: 10px; }
   .auth-field { height: 46px; margin-bottom: 12px; }
   .auth-control { height: 46px; }
   .auth-description-wrap { min-height: 44px; margin-top: 14px; }
   .auth-actions { margin-top: 16px; }
+}
+
+@media (min-width: 721px) {
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-access { top: clamp(212px, 23vh, 250px); }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-recovery-contact { margin-bottom: 10px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-recovery-image { width: auto; max-height: clamp(90px, 12vh, 135px); }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-mode-switch { margin-top: 8px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-sms-recovery { margin-top: 8px; padding-top: 6px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-suffix-prompt { margin: 4px 0 8px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-sms-recovery .auth-field { height: 37px; margin-bottom: 6px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-sms-recovery .auth-control { height: 38px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-password-rules { margin-top: 8px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-description-wrap { min-height: 30px; margin-top: 4px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-description { font-size: 13px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-actions { margin-top: 10px; }
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-submit { height: 44px; }
+}
+
+@media (min-width: 721px) and (max-height: 860px) {
+  .auth-gate[data-mode="register"] .auth-panel,
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-panel {
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    background: linear-gradient(180deg, rgb(250 252 253 / 97%), rgb(235 243 248 / 96%));
+  }
+  .auth-gate[data-mode="register"] .auth-facets,
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-facets { display: none; }
+  .auth-gate[data-mode="register"] .auth-layout,
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-layout { position: relative; inset: auto; min-height: 100%; }
+  .auth-gate[data-mode="register"] .auth-topline,
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-topline { top: 26px; }
+  .auth-gate[data-mode="register"] .auth-access,
+  .auth-gate[data-mode="recovery"]:has([data-sms-recovery-panel]:not([hidden])) .auth-access {
+    position: relative; top: auto; left: var(--auth-left);
+    margin: 148px 0 32px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

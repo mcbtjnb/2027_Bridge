@@ -1062,16 +1062,23 @@ export function createAdminPanel({
       archiveList.append(h('div', 'admin-empty', archiveState.cursorStack.length ? '本页已无更多归档记录，可点上一页返回。' : '本组暂无更早的历史归档。'));
     }
     const nav = h('div', 'admin-actions');
-    const prev = actionButton('上一页', () => {
+    const archiveNavButton = (label, onClick, disabled) => {
+      const button = h('button', 'admin-btn', label);
+      button.type = 'button';
+      button.disabled = disabled;
+      button.addEventListener('click', onClick);
+      return button;
+    };
+    const prev = archiveNavButton('上一页', () => {
+      if (!archiveState || archiveState.loading || !archiveState.cursorStack.length) return;
       const stack = archiveState.cursorStack.slice(0, -1);
       const prevCursor = archiveState.cursorStack[archiveState.cursorStack.length - 1] || '';
       openArchive(archiveState.type, prevCursor, stack);
-    });
-    prev.disabled = archiveState.loading || !archiveState.cursorStack.length;
-    const next = actionButton('下一页', () => {
-      openArchive(archiveState.type, archiveState.nextCursor || '', [...archiveState.cursorStack, archiveState.cursor]);
-    });
-    next.disabled = archiveState.loading || !archiveState.nextCursor;
+    }, archiveState.loading || !archiveState.cursorStack.length);
+    const next = archiveNavButton('下一页', () => {
+      if (!archiveState || archiveState.loading || !archiveState.nextCursor) return;
+      openArchive(archiveState.type, archiveState.nextCursor, [...archiveState.cursorStack, archiveState.cursor]);
+    }, archiveState.loading || !archiveState.nextCursor);
     nav.append(prev, next);
     archiveList.append(nav);
   }
