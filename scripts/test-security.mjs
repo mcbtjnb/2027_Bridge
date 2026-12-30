@@ -558,6 +558,71 @@ try {
   extraDataDir = null;
   ok('万能邀请码限管理员与固定时长，两人复用注册不轮换个人码，撤销/过期均 403，持久快照校验通过');
 
+  // 16. MySQL JSON key-order normalization must not change credentialVersion comparisons
+  extraDataDir = await mkdtemp(path.join(os.tmpdir(), 'bridge-kdf-order-'));
+  extraApp = await createApp({ apiOnly: true, dataDir: extraDataDir });
+  await new Promise((resolve) => extraApp.server.listen(0, '127.0.0.1', resolve));
+  const kdfBase = `http://127.0.0.1:${extraApp.server.address().port}`;
+  const kdfApi = (method, route, body, token) => api(method, route, body, { token, origin: kdfBase });
+  const kdfGroup = { id: randomUUID(), name: '键序测试组', normalizedName: normalizeName('键序测试组'), createdAt: Date.now() };
+  const kdfGroup2 = { id: randomUUID(), name: '键序测试二组', normalizedName: normalizeName('键序测试二组'), createdAt: Date.now() };
+  const kdfCred = await hashPassword('OrderPass123');
+  const kdfNow = Date.now();
+  const kdfUser = {
+    id: randomUUID(), groupId: kdfGroup.id, memberships: [kdfGroup.id],
+    name: '键序用户', normalizedName: normalizeName('键序用户'),
+    salt: kdfCred.salt, keyHash: kdfCred.keyHash, kdf: kdfCred.kdf,
+    inviteCode: generateInviteCode([]), inviteCreatedAt: kdfNow, inviteExpiresAt: kdfNow + 30 * 86400_000, createdAt: kdfNow,
+  };
+  await extraApp.store.mutate((draft) => { draft.groups.push(kdfGroup, kdfGroup2); draft.users.push(structuredClone(kdfUser)); });
+  const baseMutate = extraApp.store.mutate.bind(extraApp.store);
+  extraApp.store.mutate = (fn, opts) => baseMutate((draft, signal) => {
+    for (const user of draft.users) {
+      if (user.kdf) user.kdf = { N: user.kdf.N, p: user.kdf.p, r: user.kdf.r, maxmem: user.kdf.maxmem, version: user.kdf.version, algorithm: user.kdf.algorithm };
+    }
+    return fn(draft, signal);
+  }, opts);
+  const setHotCacheJsKdf = () => {
+    const u = extraApp.store.state.users.find((x) => x.id === kdfUser.id);
+    u.kdf = { algorithm: u.kdf.algorithm, version: u.kdf.version, N: u.kdf.N, r: u.kdf.r, p: u.kdf.p, maxmem: u.kdf.maxmem };
+  };
+
+  setHotCacheJsKdf();
+  const login1 = await kdfApi('POST', '/api/session', { displayName: '键序用户', password: 'OrderPass123' }, null);
+  assert.equal(login1.status, 200, `login with reordered kdf failed: ${JSON.stringify(login1.body)}`);
+  setHotCacheJsKdf();
+  const cardWrite = await kdfApi('POST', '/api/cards', {
+    recipient: '朋友', subject: '测试', body: '内容', anonymous: true, expectedGroupId: kdfGroup.id, paper: fakePaper,
+  }, login1.body.token);
+  assert.equal(cardWrite.status, 201, `authenticated write with reordered kdf failed: ${JSON.stringify(cardWrite.body)}`);
+
+  setHotCacheJsKdf();
+  const changePass = await kdfApi('PUT', '/api/profile/password', {
+    currentPassword: 'OrderPass123', password: 'OrderPass456', confirmPassword: 'OrderPass456',
+  }, login1.body.token);
+  assert.equal(changePass.status, 200, `password change failed: ${JSON.stringify(changePass.body)}`);
+  setHotCacheJsKdf();
+  const login2 = await kdfApi('POST', '/api/session', { displayName: '键序用户', password: 'OrderPass456' }, null);
+  assert.equal(login2.status, 200, `login after password change failed: ${JSON.stringify(login2.body)}`);
+
+  await extraApp.store.mutate((draft) => {
+    const u = draft.users.find((x) => x.id === kdfUser.id);
+    u.memberships = [...new Set([...u.memberships, kdfGroup2.id])];
+  });
+  setHotCacheJsKdf();
+  const groupSelect = await kdfApi('POST', '/api/session', { displayName: '键序用户', password: 'OrderPass456' }, null);
+  assert.equal(groupSelect.status, 200, `multi-group login pre-auth failed: ${JSON.stringify(groupSelect.body)}`);
+  assert.equal(groupSelect.body.groupSelectionRequired, true);
+  setHotCacheJsKdf();
+  const mfaFinish = await kdfApi('POST', '/api/session', { preAuthToken: groupSelect.body.preAuthToken, groupId: kdfGroup2.id }, null);
+  assert.equal(mfaFinish.status, 200, `group selection finish failed: ${JSON.stringify(mfaFinish.body)}`);
+
+  await extraApp.close();
+  extraAppClosed = true;
+  await rm(extraDataDir, { recursive: true, force: true });
+  extraDataDir = null;
+  ok('模拟 MySQL JSON kdf 键序规范化后登录、鉴权写请求、改密与选组登录均通过（credentialVersion 与键序无关）');
+
   console.log(`\n1..${passed}`);
   console.log(`ALL ${passed} security regression tests PASSED.`);
 } catch (error) {

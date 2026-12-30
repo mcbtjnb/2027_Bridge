@@ -387,7 +387,11 @@ function parseBearer(req) {
 }
 
 function credentialVersion(user) {
-  return JSON.stringify([user.salt, user.keyHash, user.kdf || null]);
+  const kdf = user.kdf || {};
+  return JSON.stringify([
+    user.salt, user.keyHash,
+    kdf.algorithm ?? null, kdf.version ?? null, kdf.N ?? null, kdf.r ?? null, kdf.p ?? null, kdf.maxmem ?? null,
+  ]);
 }
 
 function membershipIds(user) {
