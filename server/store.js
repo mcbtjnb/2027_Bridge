@@ -15,6 +15,8 @@ const LOCK_STALE_MS = 5 * 60 * 1000;
 const TMP_STALE_MS = 60 * 60 * 1000;
 const DEFAULT_MAX_QUEUE = 64;
 export const INVITE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const UNIVERSAL_INVITE_DURATIONS_MS = Object.freeze([30, 60, 180, 720, 1440, 4320].map((minutes) => minutes * 60 * 1000));
+export const MAX_UNIVERSAL_INVITES = 200;
 export const IDEMPOTENCY_TTL_MS = INVITE_TTL_MS;
 export const GROUP_ACTIVE_CARD_MAX = (() => {
   const value = Number(process.env.CARD_GROUP_ACTIVE_MAX || 1500);
@@ -84,8 +86,11 @@ export const normalizeInviteCode = (value) => typeof value === 'string'
   ? value.trim().toUpperCase().replace(/[\s-]/g, '') : '';
 export const isValidInviteCode = (value) => typeof value === 'string' && value === normalizeInviteCode(value) && new RegExp(`^[${INVITE_ALPHABET}]{12}$`).test(value);
 export const formatInviteCode = (value) => value.replace(/(.{4})(?=.)/g, '$1-');
-export const generateInviteCode = (users, invitations = []) => {
-  const active = new Set(users.flatMap((user) => [user.inviteCode, ...(user.groupInvites || []).map((invite) => invite.code)]));
+export const generateInviteCode = (users, invitations = [], universalInvites = []) => {
+  const active = new Set([
+    ...users.flatMap((user) => [user.inviteCode, ...(user.groupInvites || []).map((invite) => invite.code)]),
+    ...universalInvites.map((invite) => invite.code),
+  ]);
   const used = new Set(invitations.map((item) => item.codeHash));
   let code;
   do {
@@ -147,7 +152,7 @@ function isValidIsoDate(value) {
 }
 
 function emptyState() {
-  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], idempotency: [], auditLog: [], smsLog: [], smsChallenges: [], cardCounters: {} };
+  return { version: 4, groups: [], users: [], sessions: [], cards: [], invitations: [], universalInvites: [], idempotency: [], auditLog: [], smsLog: [], smsChallenges: [], cardCounters: {} };
 }
 
 function pruneDraftSessions(draft) {
@@ -434,6 +439,41 @@ function checkInvitations(invitations, groupIds, usersById, deletedGroupIds = ne
   return codeHashes;
 }
 
+const UNIVERSAL_INVITE_KEYS = new Set([
+  'id', 'groupId', 'code', 'createdAt', 'expiresAt', 'createdBy', 'usedCount',
+  'lastUsedAt', 'revokedAt', 'revokedBy',
+]);
+const UNIVERSAL_INVITE_DURATIONS = new Set(UNIVERSAL_INVITE_DURATIONS_MS);
+
+function checkUniversalInvites(records, groupIds, users, usedCodes) {
+  if (!Array.isArray(records) || records.length > MAX_UNIVERSAL_INVITES) throw new Error('分组万能邀请码集合无效');
+  const ids = new Set();
+  const codes = new Set(users.flatMap((user) => [user.inviteCode, ...(user.groupInvites || []).map((invite) => invite.code)]));
+  for (const invite of records) {
+    if (!isObject(invite) || Object.keys(invite).some((key) => !UNIVERSAL_INVITE_KEYS.has(key)) ||
+        typeof invite.id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(invite.id) || ids.has(invite.id) ||
+        typeof invite.groupId !== 'string' || !groupIds.has(invite.groupId) ||
+        !isValidInviteCode(invite.code) || codes.has(invite.code) || usedCodes.has(sha256(invite.code)) ||
+        typeof invite.createdBy !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(invite.createdBy) ||
+        !isValidTimestamp(invite.createdAt) || !isValidTimestamp(invite.expiresAt) ||
+        !UNIVERSAL_INVITE_DURATIONS.has(invite.expiresAt - invite.createdAt) ||
+        !Number.isInteger(invite.usedCount) || invite.usedCount < 0 || invite.usedCount > 1_000_000_000 ||
+        (invite.usedCount === 0) !== !hasOwn(invite, 'lastUsedAt') ||
+        hasOwn(invite, 'revokedAt') !== hasOwn(invite, 'revokedBy')) {
+      throw new Error('分组万能邀请码格式错误、重复或有效期无效');
+    }
+    if (hasOwn(invite, 'lastUsedAt') && (!isValidTimestamp(invite.lastUsedAt) || invite.lastUsedAt < invite.createdAt)) {
+      throw new Error('分组万能邀请码最近使用时间无效');
+    }
+    if (hasOwn(invite, 'revokedAt') && (!isValidTimestamp(invite.revokedAt) || invite.revokedAt < invite.createdAt ||
+        typeof invite.revokedBy !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(invite.revokedBy))) {
+      throw new Error('分组万能邀请码撤销记录无效');
+    }
+    ids.add(invite.id);
+    codes.add(invite.code);
+  }
+}
+
 function checkIdempotency(records, groupIds, usersById, cardsByKey) {
   const keys = new Set();
   for (const record of records) {
@@ -571,6 +611,7 @@ function validateV4(data) {
   const cardsByKey = checkCards(data.cards, groupIds, usersById);
   const deletedGroupIds = new Set(data.groups.filter((group) => group.deletedAt).map((group) => group.id));
   const usedCodes = checkInvitations(data.invitations, groupIds, usersById, deletedGroupIds);
+  checkUniversalInvites(data.universalInvites, groupIds, data.users, usedCodes);
   if (data.users.some((user) => usedCodes.has(sha256(user.inviteCode)))) {
     throw new Error('有效邀请码与历史邀请码重复');
   }
@@ -613,7 +654,7 @@ function checkMigrationNameConflicts(data) {
 
 function migrateV3Data(data) {
   validateV3(data);
-  const migrated = { ...structuredClone(data), version: 4, idempotency: [], auditLog: [] };
+  const migrated = { ...structuredClone(data), version: 4, universalInvites: [], idempotency: [], auditLog: [] };
   const now = Date.now();
   for (const user of migrated.users) {
     user.kdf = { ...(user.kdf || LEGACY_KDF) };
@@ -680,8 +721,9 @@ function migrateData(data) {
   if (data.version === 2) return migrateV2Data(data);
   if (data.version === 1 || data.version === undefined) return migrateV1Data(data);
   if (data.version === 3) return migrateV3Data(data);
-  validateV4(data);
   const loaded = structuredClone(data);
+  if (!Array.isArray(loaded.universalInvites)) loaded.universalInvites = [];
+  validateV4(loaded);
   if (!loaded.auditLog) loaded.auditLog = [];
   if (!Array.isArray(loaded.smsLog)) loaded.smsLog = [];
   if (!Array.isArray(loaded.smsChallenges)) loaded.smsChallenges = [];
@@ -717,6 +759,7 @@ function processAlive(pid) {
 }
 
 function completeRuntimeState(draft, previous) {
+  if (!Array.isArray(draft.universalInvites)) draft.universalInvites = [];
   if (!draft.auditLog) draft.auditLog = [];
   if (!Array.isArray(draft.smsChallenges)) draft.smsChallenges = [];
   pruneCardCounters(draft);
@@ -733,7 +776,7 @@ function completeRuntimeState(draft, previous) {
     const groupInvites = user.groupInvites || (user.groupInvites = []);
     for (const groupId of user.memberships) {
       if (groupId === user.groupId || groupInvites.some((invite) => invite.groupId === groupId)) continue;
-      groupInvites.push({ groupId, code: generateInviteCode(draft.users, draft.invitations), createdAt: now, expiresAt: now + INVITE_TTL_MS });
+      groupInvites.push({ groupId, code: generateInviteCode(draft.users, draft.invitations, draft.universalInvites), createdAt: now, expiresAt: now + INVITE_TTL_MS });
     }
     if (user.totpPending && now - user.totpPending.createdAt > 10 * 60 * 1000) delete user.totpPending;
     if (user.phoneHash) {
@@ -752,7 +795,7 @@ function completeRuntimeState(draft, previous) {
   const used = new Set(draft.invitations.map((item) => item.codeHash));
   for (const user of draft.users) {
     if (!used.has(sha256(user.inviteCode))) continue;
-    user.inviteCode = generateInviteCode(draft.users, draft.invitations);
+    user.inviteCode = generateInviteCode(draft.users, draft.invitations, draft.universalInvites);
     user.inviteCreatedAt = now;
     user.inviteExpiresAt = now + INVITE_TTL_MS;
   }
@@ -1370,10 +1413,10 @@ export class MySqlStore extends Store {
   async importState(state) {
     validateV4(state);
     return this.mutate((draft) => {
-      if (['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency', 'auditLog'].some((key) => draft[key].length)) {
+      if (['groups', 'users', 'sessions', 'cards', 'invitations', 'universalInvites', 'idempotency', 'auditLog'].some((key) => draft[key].length)) {
         throw storeError('目标 MySQL 数据库不是空库，已拒绝覆盖', 409, 'STORE_NOT_EMPTY');
       }
-      for (const key of ['groups', 'users', 'sessions', 'cards', 'invitations', 'idempotency', 'auditLog']) {
+      for (const key of ['groups', 'users', 'sessions', 'cards', 'invitations', 'universalInvites', 'idempotency', 'auditLog']) {
         draft[key] = structuredClone(state[key] || []);
       }
       return {
@@ -1382,6 +1425,7 @@ export class MySqlStore extends Store {
         sessions: draft.sessions.length,
         cards: draft.cards.length,
         invitations: draft.invitations.length,
+        universalInvites: draft.universalInvites.length,
         idempotency: draft.idempotency.length,
         auditLog: draft.auditLog.length,
       };

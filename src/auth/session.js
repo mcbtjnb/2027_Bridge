@@ -450,6 +450,18 @@ export function createCardSession({
     return (await request('/api/admin/cards', { method: 'DELETE', body: { cardId, groupId } })).data;
   }
 
+  async function listAdminUniversalInvites() {
+    return (await request('/api/admin/universal-invites')).data;
+  }
+
+  async function createAdminUniversalInvite({ groupId, durationMs }) {
+    return (await request('/api/admin/universal-invites', { method: 'POST', body: { groupId, durationMs } })).data;
+  }
+
+  async function deleteAdminUniversalInvite({ id }) {
+    return (await request('/api/admin/universal-invites', { method: 'DELETE', body: { id } })).data;
+  }
+
   async function switchGroup(groupId) {
     const { data } = await request('/api/profile/group', { method: 'PUT', body: { groupId } });
     return applyGroupSession(data);
@@ -694,6 +706,9 @@ export function createCardSession({
     clearAdminUserPhone,
     rotateAdminInvite,
     deleteAdminCard,
+    listAdminUniversalInvites,
+    createAdminUniversalInvite,
+    deleteAdminUniversalInvite,
     switchGroup,
     joinGroup,
     refresh,

@@ -33,6 +33,7 @@ const AUDIT_EVENT_LABELS = {
   invite_rotate: '轮换邀请码',
 };
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+const UNIVERSAL_DURATIONS_MS = [30, 60, 180, 720, 1440, 4320].map((minutes) => minutes * 60 * 1000);
 let instanceCount = 0;
 
 function h(tag, className = '', text = '') {
@@ -85,6 +86,15 @@ function formatCode(value) {
 
 function formatExpiry(value) {
   return value ? `有效期至：${formatTime(value)}` : '有效期：直至使用或主动轮换';
+}
+
+function formatRemaining(expiresAt) {
+  const minutes = Math.max(0, Math.ceil((Number(expiresAt) - Date.now()) / 60_000));
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const rest = minutes % 60;
+  return [days ? `${days} 天` : '', hours ? `${hours} 小时` : '', !days && rest ? `${rest} 分钟` : '']
+    .filter(Boolean).join(' ') || '不足 1 分钟';
 }
 
 function errorText(error, fallback) {
@@ -156,6 +166,24 @@ export function createAdminPanel({
           <p class="admin-status" data-admin-cards-status role="status" aria-live="polite"></p>
         </section>
         <section class="admin-panel" role="tabpanel" id="${uid}-panel-invitations" aria-labelledby="${uid}-tab-invitations" data-admin-panel="invitations" hidden>
+          <form class="admin-universal-form" data-admin-universal-form novalidate>
+            <div class="admin-section-head admin-universal-heading">
+              <h3 class="admin-section-title">万能邀请码</h3>
+            </div>
+            <label class="admin-label">加入分组<select class="admin-select" data-admin-universal-group required aria-label="选择万能邀请码分组"></select></label>
+            <label class="admin-label">有效期<select class="admin-select" data-admin-universal-duration required aria-label="选择万能邀请码有效期">
+              <option value="1800000">30 分钟</option>
+              <option value="3600000" selected>1 小时</option>
+              <option value="10800000">3 小时</option>
+              <option value="43200000">12 小时</option>
+              <option value="86400000">1 天</option>
+              <option value="259200000">3 天</option>
+            </select></label>
+            <button type="submit" class="admin-btn admin-btn-primary" data-admin-action>生成万能邀请码</button>
+            <p class="admin-help">有效期内可由多人重复使用，不消耗次数；撤销后立即失效。服务端仅接受上述固定时长。</p>
+          </form>
+          <p class="admin-status" data-admin-universal-status role="status" aria-live="polite"></p>
+          <div class="admin-universal-list" data-admin-universal-list></div>
           <p class="admin-help" data-admin-invites-desc></p>
           <div class="admin-invite-list" data-admin-invite-list></div>
           <p class="admin-status" data-admin-invites-status role="status" aria-live="polite"></p>
@@ -196,6 +224,11 @@ export function createAdminPanel({
   const cardsDesc = q('[data-admin-cards-desc]');
   const cardsList = q('[data-admin-card-list]');
   const cardsStatus = q('[data-admin-cards-status]');
+  const universalForm = q('[data-admin-universal-form]');
+  const universalGroupSelect = q('[data-admin-universal-group]');
+  const universalDurationSelect = q('[data-admin-universal-duration]');
+  const universalStatus = q('[data-admin-universal-status]');
+  const universalList = q('[data-admin-universal-list]');
   const invitesDesc = q('[data-admin-invites-desc]');
   const invitesList = q('[data-admin-invite-list]');
   const invitesStatus = q('[data-admin-invites-status]');
@@ -217,6 +250,8 @@ export function createAdminPanel({
   let cardsOffset = 0;
   let auditOffset = 0;
   let invitationsOffset = 0;
+  let universalInvites = [];
+  let universalGroupId = '';
   let auditEventFilter = '';
   let archiveState = null;
   let archiveSeq = 0;
@@ -237,7 +272,7 @@ export function createAdminPanel({
   }
 
   function clearPanelStatuses() {
-    [createStatus, groupsStatus, membersStatus, cardsStatus, invitesStatus, auditStatus].forEach((node) => setStatus(node));
+    [createStatus, groupsStatus, membersStatus, cardsStatus, universalStatus, invitesStatus, auditStatus].forEach((node) => setStatus(node));
   }
 
   function actionButton(label, onClick, className = 'admin-btn') {
@@ -253,6 +288,8 @@ export function createAdminPanel({
     dialog.setAttribute('aria-busy', String(actionPending || loading));
     overlay.querySelectorAll('[data-admin-action]').forEach((button) => { button.disabled = actionPending; });
     groupSelect.disabled = actionPending || loading || groups.length === 0;
+    universalGroupSelect.disabled = actionPending || loading || !groups.some((group) => !isDeletedGroup(group));
+    universalDurationSelect.disabled = actionPending || loading;
   }
 
   function groupNameOf(groupId) {
@@ -963,6 +1000,75 @@ export function createAdminPanel({
     auditList.append(buildPager(auditOffset, auditTotal, entries.length, (next) => { auditOffset = next; loadData(); }));
   }
 
+  function renderUniversalInvites() {
+    const activeGroups = groups.filter((group) => !isDeletedGroup(group));
+    const options = activeGroups.map((group) => {
+      const option = h('option', '', group.name);
+      option.value = group.id;
+      return option;
+    });
+    universalGroupSelect.replaceChildren(...options);
+    if (!activeGroups.some((group) => group.id === universalGroupId)) {
+      universalGroupId = activeGroups.some((group) => group.id === selectedGroupId) ? selectedGroupId : (activeGroups[0]?.id || '');
+    }
+    universalGroupSelect.value = universalGroupId;
+    universalGroupSelect.disabled = actionPending || loading || !activeGroups.length;
+    universalDurationSelect.disabled = actionPending || loading;
+    universalList.replaceChildren();
+    const records = universalInvites.filter((invite) => invite.groupId === universalGroupId)
+      .sort((a, b) => b.createdAt - a.createdAt).slice(0, 50);
+    if (!records.length) {
+      universalList.append(h('div', 'admin-empty', universalGroupId ? '该分组暂无万能邀请码。' : '暂无可用分组。'));
+      return;
+    }
+    for (const invite of records) {
+      const revoked = Boolean(invite.revokedAt);
+      const expired = Number(invite.expiresAt) <= Date.now();
+      const active = !revoked && !expired;
+      const status = revoked ? '已撤销' : expired ? '已过期' : '有效';
+      const item = h('article', 'admin-item admin-universal-item');
+      const head = h('div', 'admin-item-head');
+      head.append(
+        h('h3', 'admin-item-title', '分组万能邀请码'),
+        h('span', `admin-badge${active ? ' admin-badge-ok' : ' admin-badge-muted'}`, status),
+      );
+      const meta = h('dl', 'admin-meta');
+      meta.append(
+        metaField('所属分组', groupNameOf(invite.groupId)),
+        metaField('到期时间', formatTime(invite.expiresAt)),
+        metaField('剩余有效期', active ? formatRemaining(invite.expiresAt) : '—'),
+        metaField('使用次数', `${invite.usedCount || 0} 次`),
+        metaField('创建时间', formatTime(invite.createdAt)),
+      );
+      if (invite.lastUsedAt) meta.append(metaField('最近使用', formatTime(invite.lastUsedAt)));
+      if (revoked) meta.append(metaField('撤销时间', formatTime(invite.revokedAt)));
+      item.append(head, copyableId(formatCode(invite.code)), meta);
+      if (active) {
+        const actions = h('div', 'admin-actions');
+        const slot = h('div', 'admin-inline-slot');
+        slot.hidden = true;
+        const revokeButton = actionButton('撤销并立即停用', () => {
+          mountConfirm(slot, buildConfirmBox({
+            title: '确认撤销这个万能邀请码？',
+            description: '撤销后立即不能再用于发送注册短信或注册，历史记录与使用次数会保留。',
+            confirmLabel: '确认撤销',
+            onConfirm: () => runMutation({
+              statusEl: universalStatus,
+              pendingText: '正在撤销万能邀请码…',
+              refreshSession: false,
+              run: () => session.deleteAdminUniversalInvite({ id: invite.id }),
+              successText: '万能邀请码已撤销。',
+            }),
+          }));
+        });
+        revokeButton.classList.add('admin-btn-danger');
+        actions.append(revokeButton);
+        item.append(actions, slot);
+      }
+      universalList.append(item);
+    }
+  }
+
   function renderInvitations() {
     invitesList.replaceChildren();
     if (!detail || detail.group?.id !== selectedGroupId) {
@@ -1088,6 +1194,7 @@ export function createAdminPanel({
     renderGroupsTab();
     renderMembers();
     renderCards();
+    renderUniversalInvites();
     renderInvitations();
     renderAudit();
     renderArchivePanel();
@@ -1097,9 +1204,12 @@ export function createAdminPanel({
 
   function clearDynamicDom() {
     closeArchive();
-    [groupList, membersList, cardsList, invitesList, auditList, inviteResult].forEach((node) => node.replaceChildren());
+    [groupList, membersList, cardsList, universalList, invitesList, auditList, inviteResult].forEach((node) => node.replaceChildren());
     inviteResult.hidden = true;
     groupSelect.replaceChildren();
+    universalGroupSelect.replaceChildren();
+    universalInvites = [];
+    universalGroupId = '';
     [groupSummary, membersDesc, cardsDesc, invitesDesc, auditDesc].forEach((node) => { node.textContent = ''; });
     setStatus(loadStatus);
     clearPanelStatuses();
@@ -1150,10 +1260,15 @@ export function createAdminPanel({
       detail = null;
       renderAll();
       setStatus(loadStatus, `正在加载「${groupNameOf(selectedGroupId)}」的详情…`);
-      const rawDetail = typeof session?.readAdminGroup === 'function'
-        ? await session.readAdminGroup(selectedGroupId, { cardsOffset, auditOffset, auditEvent: auditEventFilter, invitationsOffset }) : null;
+      const [rawDetail, universalData] = await Promise.all([
+        typeof session?.readAdminGroup === 'function'
+          ? session.readAdminGroup(selectedGroupId, { cardsOffset, auditOffset, auditEvent: auditEventFilter, invitationsOffset })
+          : Promise.resolve(null),
+        session.listAdminUniversalInvites(),
+      ]);
       if (!isAlive(seq)) return;
       detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : { group: { id: selectedGroupId, name: selectedGroupId }, members: [], cards: [], invitations: [], audit: [] };
+      universalInvites = Array.isArray(universalData?.universalInvites) ? universalData.universalInvites : [];
       loading = false;
       syncBusy();
       setStatus(loadStatus);
@@ -1169,6 +1284,7 @@ export function createAdminPanel({
 
   function switchGroup(groupId) {
     selectedGroupId = groupId;
+    universalGroupId = groupId;
     cardsOffset = 0;
     auditOffset = 0;
     invitationsOffset = 0;
@@ -1363,6 +1479,28 @@ export function createAdminPanel({
 
   groupSelect.addEventListener('change', () => {
     if (groupSelect.value && groupSelect.value !== selectedGroupId) switchGroup(groupSelect.value);
+  }, { signal });
+
+  universalGroupSelect.addEventListener('change', () => {
+    universalGroupId = universalGroupSelect.value;
+    renderUniversalInvites();
+  }, { signal });
+
+  universalForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (actionPending) return;
+    const durationMs = Number(universalDurationSelect.value);
+    if (!universalGroupId || !UNIVERSAL_DURATIONS_MS.includes(durationMs)) {
+      setStatus(universalStatus, '请选择有效分组和固定有效期档位。', 'error');
+      return;
+    }
+    runMutation({
+      statusEl: universalStatus,
+      pendingText: '正在生成万能邀请码…',
+      refreshSession: false,
+      run: () => session.createAdminUniversalInvite({ groupId: universalGroupId, durationMs }),
+      successText: '万能邀请码已生成，可在下方复制。',
+    });
   }, { signal });
 
   overlay.querySelectorAll('[data-admin-tab]').forEach((button) => {

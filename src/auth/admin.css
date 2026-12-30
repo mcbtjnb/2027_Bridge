@@ -357,6 +357,28 @@
 }
 .admin-invite-code:focus-visible { outline: 1px solid #b8dce8; outline-offset: 3px; }
 
+.admin-universal-form {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(150px, .65fr) auto;
+  align-items: end;
+  gap: 12px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--admin-line);
+}
+.admin-universal-form .admin-label { margin: 0; }
+.admin-universal-heading,
+.admin-universal-form .admin-help { grid-column: 1 / -1; }
+.admin-universal-heading { margin-bottom: 0; }
+.admin-universal-form .admin-help { margin: 0; }
+.admin-universal-list { margin: 14px 0 24px; padding-bottom: 12px; border-bottom: 1px solid var(--admin-line); }
+.admin-universal-item > .admin-id-value { margin: 0 0 12px; }
+.admin-universal-item .admin-account-id {
+  color: #e0edf2;
+  font-size: 18px;
+  letter-spacing: .08em;
+  user-select: all;
+}
+
 .admin-card-section + .admin-card-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--admin-line); }
 .admin-section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin-bottom: 10px; }
 .admin-section-title { margin: 0; color: #e4eff3; font-size: 15px; font-weight: 500; }
@@ -408,6 +430,10 @@
   .admin-actions .admin-btn { flex: 1 1 calc(50% - 8px); min-width: 120px; }
   .admin-invite-meta { grid-template-columns: 1fr; }
   .admin-invite-code { font-size: 17px; }
+  .admin-universal-form { grid-template-columns: 1fr; }
+  .admin-universal-form .admin-btn { width: 100%; }
+  .admin-universal-item .admin-account-id { font-size: 16px; }
+  .admin-universal-item .admin-btn-small { min-height: 40px; }
   .admin-rules { grid-template-columns: 1fr 1fr; }
 }
 

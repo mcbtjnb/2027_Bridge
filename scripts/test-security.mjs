@@ -100,14 +100,14 @@ const base = `http://127.0.0.1:${app.server.address().port}`;
 let ipSeq = 1;
 const nextIp = () => `198.51.100.${(ipSeq++ % 240) + 2}`;
 
-async function api(method, route, body, { token, ip, headers: extraHeaders } = {}) {
+async function api(method, route, body, { token, ip, headers: extraHeaders, origin = base } = {}) {
   const headers = {
     ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(extraHeaders || {}),
   };
   if (ip !== null) headers['X-Forwarded-For'] = `203.0.113.200, ${ip || nextIp()}`;
-  const res = await fetch(`${base}${route}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const res = await fetch(`${origin}${route}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch {}
@@ -165,8 +165,8 @@ async function makeSession(userId) {
   });
   return token;
 }
-async function sendSms(payload, token) {
-  const res = await api('POST', '/api/sms/send', { ...payload, captchaVerifyParam: 'good-ticket' }, { token });
+async function sendSms(payload, token, origin = base) {
+  const res = await api('POST', '/api/sms/send', { ...payload, captchaVerifyParam: 'good-ticket' }, { token, origin });
   assert.equal(res.status, 200, `sendSms failed: ${JSON.stringify(res.body)}`);
   return res.body;
 }
@@ -174,6 +174,9 @@ const codeFor = (scheme, phone) => provider.codes.get(`${scheme}|${phone}`);
 const fakePaper = { color: '#eee5d2', colorName: '暖米白', pattern: 'plain', patternName: '素纸' };
 
 let appClosed = false;
+let extraApp = null;
+let extraAppClosed = false;
+let extraDataDir = null;
 try {
   // 1. Route whitelist consistency + unknown API pre-404 without DB refresh + 404 in failure limiter
   const src = await readFile(path.join(ROOT, 'server.js'), 'utf8');
@@ -444,6 +447,117 @@ try {
   }
   ok('生产构建中 CSP meta 位于 <head> 内所有 script/link 标签之前且无 source map');
 
+  // 15. Universal group invites: fixed TTL, reuse, revoke, expiry and persisted validation
+  extraDataDir = await mkdtemp(path.join(os.tmpdir(), 'bridge-universal-invite-'));
+  extraApp = await createApp({ apiOnly: true, dataDir: extraDataDir });
+  await new Promise((resolve) => extraApp.server.listen(0, '127.0.0.1', resolve));
+  const universalBase = `http://127.0.0.1:${extraApp.server.address().port}`;
+  const universalGroup = { id: randomUUID(), name: '万能码测试组', normalizedName: normalizeName('万能码测试组'), createdAt: Date.now() };
+  const universalAdminPass = await hashPassword('UniversalAdmin123');
+  const universalAdmin = {
+    id: randomUUID(), groupId: universalGroup.id, memberships: [universalGroup.id], role: 'admin',
+    name: '万能码管理员', normalizedName: normalizeName('万能码管理员'),
+    salt: universalAdminPass.salt, keyHash: universalAdminPass.keyHash, kdf: universalAdminPass.kdf,
+    inviteCode: generateInviteCode([]), inviteCreatedAt: Date.now(), inviteExpiresAt: Date.now() + 30 * 86400_000, createdAt: Date.now(),
+  };
+  const universalMemberPass = await hashPassword('UniversalMember123');
+  const universalMember = {
+    id: randomUUID(), groupId: universalGroup.id, memberships: [universalGroup.id],
+    name: '万能码普通成员', normalizedName: normalizeName('万能码普通成员'),
+    salt: universalMemberPass.salt, keyHash: universalMemberPass.keyHash, kdf: universalMemberPass.kdf,
+    inviteCode: generateInviteCode([universalAdmin]), inviteCreatedAt: Date.now(), inviteExpiresAt: Date.now() + 30 * 86400_000, createdAt: Date.now(),
+  };
+  const universalAdminToken = `universal-admin-${randomUUID()}`;
+  const universalMemberToken = `universal-member-${randomUUID()}`;
+  await extraApp.store.mutate((draft) => {
+    draft.groups.push(universalGroup);
+    draft.users.push(universalAdmin, universalMember);
+    for (const [token, userId] of [[universalAdminToken, universalAdmin.id], [universalMemberToken, universalMember.id]]) {
+      draft.sessions.push({ tokenHash: storeSha256(token), userId, groupId: universalGroup.id, createdAt: Date.now(), expiresAt: Date.now() + 3600_000 });
+    }
+  });
+  const adminPersonalCode = extraApp.store.state.users.find((user) => user.id === universalAdmin.id).inviteCode;
+  const universalApi = (method, route, body, token = universalAdminToken) => api(method, route, body, { token, origin: universalBase });
+  const registrationBody = (name, phone, inviteCode, challengeId = randomUUID(), smsCode = '123456') => ({
+    displayName: name, password: 'UniversalPass123', confirmPassword: 'UniversalPass123',
+    phone, inviteCode, challengeId, smsCode,
+  });
+  async function registerWithUniversal(name, phone, inviteCode) {
+    const sent = await sendSms({ purpose: 'register', phone, inviteCode }, null, universalBase);
+    return universalApi('POST', '/api/register', registrationBody(name, phone, inviteCode, sent.challengeId, codeFor('bridge-register', phone)), null);
+  }
+
+  const forbidden = await universalApi('POST', '/api/admin/universal-invites', { groupId: universalGroup.id, durationMs: 30 * 60_000 }, universalMemberToken);
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.body.error.code, 'ADMIN_REQUIRED');
+  assert.equal((await universalApi('GET', '/api/admin/universal-invites', undefined, universalMemberToken)).status, 403);
+  for (const durationMs of [5 * 60_000, 10 * 86400_000, -30 * 60_000]) {
+    const invalidDuration = await universalApi('POST', '/api/admin/universal-invites', { groupId: universalGroup.id, durationMs });
+    assert.equal(invalidDuration.status, 400, `duration ${durationMs} must be rejected`);
+  }
+
+  const created = await universalApi('POST', '/api/admin/universal-invites', { groupId: universalGroup.id, durationMs: 30 * 60_000 });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const universalId = created.body.universalInvite.id;
+  const universalCode = storeMod.normalizeInviteCode(created.body.universalInvite.code);
+  assert.equal(created.body.universalInvite.code, storeMod.formatInviteCode(universalCode));
+  assert.equal(created.body.universalInvite.expiresAt - created.body.universalInvite.createdAt, 30 * 60_000);
+  const first = await registerWithUniversal('万能用户甲', '13600001001', universalCode);
+  const second = await registerWithUniversal('万能用户乙', '13600001002', universalCode);
+  assert.equal(first.status, 201, JSON.stringify(first.body));
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  assert.equal(first.body.group.id, universalGroup.id);
+  assert.equal(second.body.group.id, universalGroup.id);
+  let storedUniversal = extraApp.store.state.universalInvites.find((invite) => invite.id === universalId);
+  assert.equal(storedUniversal.usedCount, 2);
+  assert.ok(storedUniversal.lastUsedAt >= storedUniversal.createdAt);
+  assert.equal(storedUniversal.code, universalCode);
+  assert.equal(extraApp.store.state.invitations.length, 0, 'universal registrations must not create personal invitation rows');
+  assert.equal(extraApp.store.state.users.find((user) => user.id === universalAdmin.id).inviteCode, adminPersonalCode, 'personal invite must not rotate');
+  for (const name of ['万能用户甲', '万能用户乙']) {
+    const registered = extraApp.store.state.users.find((user) => user.name === name);
+    assert.equal(registered.groupId, universalGroup.id);
+    assert.deepEqual(registered.memberships, [universalGroup.id]);
+  }
+
+  const revoked = await universalApi('DELETE', '/api/admin/universal-invites', { id: universalId });
+  assert.equal(revoked.status, 200, JSON.stringify(revoked.body));
+  const revokedSend = await universalApi('POST', '/api/sms/send', { purpose: 'register', phone: '13600001003', inviteCode: universalCode, captchaVerifyParam: 'good-ticket' }, null);
+  const revokedRegister = await universalApi('POST', '/api/register', registrationBody('撤销后用户', '13600001003', universalCode), null);
+  for (const response of [revokedSend, revokedRegister]) {
+    assert.equal(response.status, 403);
+    assert.equal(response.body.error.code, 'INVALID_INVITE');
+  }
+
+  const expiring = await universalApi('POST', '/api/admin/universal-invites', { groupId: universalGroup.id, durationMs: 30 * 60_000 });
+  assert.equal(expiring.status, 201, JSON.stringify(expiring.body));
+  const expiredId = expiring.body.universalInvite.id;
+  const expiredCode = storeMod.normalizeInviteCode(expiring.body.universalInvite.code);
+  await extraApp.store.mutate((draft) => {
+    const invite = draft.universalInvites.find((item) => item.id === expiredId);
+    invite.createdAt = Date.now() - 30 * 60_000 - 1000;
+    invite.expiresAt = invite.createdAt + 30 * 60_000;
+  });
+  const expiredSend = await universalApi('POST', '/api/sms/send', { purpose: 'register', phone: '13600001004', inviteCode: expiredCode, captchaVerifyParam: 'good-ticket' }, null);
+  const expiredRegister = await universalApi('POST', '/api/register', registrationBody('过期后用户', '13600001004', expiredCode), null);
+  for (const response of [expiredSend, expiredRegister]) {
+    assert.equal(response.status, 403);
+    assert.equal(response.body.error.code, 'INVALID_INVITE');
+  }
+  const listed = await universalApi('GET', '/api/admin/universal-invites');
+  assert.equal(listed.status, 200);
+  assert.ok(listed.body.universalInvites.some((invite) => invite.id === universalId && invite.revokedAt && invite.usedCount === 2));
+  const snapshot = new storeMod.Store(path.join(extraDataDir, 'river-post.json'));
+  await snapshot.init({ readOnly: true });
+  assert.equal(snapshot.state.universalInvites.find((invite) => invite.id === universalId).usedCount, 2);
+  assert.ok(snapshot.state.universalInvites.find((invite) => invite.id === expiredId).expiresAt <= Date.now());
+  await snapshot.close();
+  await extraApp.close();
+  extraAppClosed = true;
+  await rm(extraDataDir, { recursive: true, force: true });
+  extraDataDir = null;
+  ok('万能邀请码限管理员与固定时长，两人复用注册不轮换个人码，撤销/过期均 403，持久快照校验通过');
+
   console.log(`\n1..${passed}`);
   console.log(`ALL ${passed} security regression tests PASSED.`);
 } catch (error) {
@@ -451,6 +565,8 @@ try {
   process.exitCode = 1;
 } finally {
   if (!appClosed) await app.close().catch(() => {});
+  if (extraApp && !extraAppClosed) await extraApp.close().catch(() => {});
+  if (extraDataDir) await rm(extraDataDir, { recursive: true, force: true }).catch(() => {});
   mockServer.closeAllConnections?.();
   await new Promise((resolve) => mockServer.close(resolve));
   await rm(dataDir, { recursive: true, force: true });

@@ -23,6 +23,8 @@ import {
   isValidInviteCode,
   formatInviteCode,
   generateInviteCode,
+  UNIVERSAL_INVITE_DURATIONS_MS,
+  MAX_UNIVERSAL_INVITES,
   GROUP_ACTIVE_CARD_MAX,
   USER_CARD_DAILY_LIMIT,
   GROUP_CARD_DAILY_LIMIT,
@@ -49,7 +51,7 @@ export const KNOWN_API_ROUTES = new Set([
   '/api/health', '/api/auth-config', '/api/sms/send', '/api/password/reset', '/api/register', '/api/session',
   '/api/profile', '/api/profile/password', '/api/profile/phone', '/api/profile/invite', '/api/admin/groups',
   '/api/admin/group', '/api/admin/archive', '/api/admin/audit', '/api/admin/members', '/api/admin/users/password',
-  '/api/admin/users/phone', '/api/admin/users', '/api/admin/invites', '/api/admin/cards', '/api/profile/group',
+  '/api/admin/users/phone', '/api/admin/users', '/api/admin/invites', '/api/admin/universal-invites', '/api/admin/cards', '/api/profile/group',
   '/api/profile/groups', '/api/profile/totp', '/api/cards', '/api/events',
 ]);
 const MAX_USERS = 1000;
@@ -608,12 +610,12 @@ function inviteDetails(user, groupId) {
   return (user.groupInvites || []).find((invite) => invite.groupId === groupId) || null;
 }
 
-function ensureGroupInvite(user, users, invitations, groupId, now = Date.now()) {
+function ensureGroupInvite(user, users, invitations, groupId, now = Date.now(), universalInvites = []) {
   if (groupId === user.groupId) return inviteDetails(user, groupId);
   let invite = inviteDetails(user, groupId);
   if (!invite) {
     user.groupInvites = user.groupInvites || [];
-    invite = { groupId, code: generateInviteCode(users, invitations), createdAt: now, expiresAt: now + INVITE_TTL_MS };
+    invite = { groupId, code: generateInviteCode(users, invitations, universalInvites), createdAt: now, expiresAt: now + INVITE_TTL_MS };
     user.groupInvites.push(invite);
   }
   return invite;
@@ -631,26 +633,39 @@ function activeInviteUser(state, code) {
   return null;
 }
 
-function rotateInvite(user, users, invitations, now = Date.now(), groupId = user.groupId) {
+function activeRegistrationInvite(state, code) {
+  const personal = activeInviteUser(state, code);
+  if (personal) return personal;
+  const now = Date.now();
+  const universalInvite = (state.universalInvites || []).find((invite) =>
+    invite.code === code && !invite.revokedAt && invite.expiresAt > now && activeGroup(state, invite.groupId));
+  return universalInvite ? { universalInvite, groupId: universalInvite.groupId } : null;
+}
+
+function invalidInvite() {
+  return new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被撤销');
+}
+
+function rotateInvite(user, users, invitations, now = Date.now(), groupId = user.groupId, universalInvites = []) {
   if (groupId === user.groupId) {
-    user.inviteCode = generateInviteCode(users, invitations);
+    user.inviteCode = generateInviteCode(users, invitations, universalInvites);
     user.inviteCreatedAt = now;
     user.inviteExpiresAt = now + INVITE_TTL_MS;
     return;
   }
-  const invite = ensureGroupInvite(user, users, invitations, groupId, now);
-  invite.code = generateInviteCode(users, invitations);
+  const invite = ensureGroupInvite(user, users, invitations, groupId, now, universalInvites);
+  invite.code = generateInviteCode(users, invitations, universalInvites);
   invite.createdAt = now;
   invite.expiresAt = now + INVITE_TTL_MS;
 }
 
-function migrateDefaultGroup(user, groupId, users, invitations, now = Date.now()) {
+function migrateDefaultGroup(user, groupId, users, invitations, now = Date.now(), universalInvites = []) {
   const previousGroupId = user.groupId;
   if (previousGroupId === groupId) return;
   const invite = (user.groupInvites || []).find((item) => item.groupId === groupId);
   user.groupInvites = (user.groupInvites || []).filter((item) => item.groupId !== previousGroupId && item.groupId !== groupId);
   user.groupId = groupId;
-  user.inviteCode = invite?.code || generateInviteCode(users, invitations);
+  user.inviteCode = invite?.code || generateInviteCode(users, invitations, universalInvites);
   user.inviteCreatedAt = invite?.createdAt || now;
   user.inviteExpiresAt = invite?.expiresAt || now + INVITE_TTL_MS;
 }
@@ -689,6 +704,20 @@ function adminCard(card, state) {
     ...(card.deletedAt ? { deletedAt: card.deletedAt, deletedByAccount: { ...card.deletedByAccount } } : {}),
     ...(card.createdSessionHash ? { createdSessionHash: card.createdSessionHash } : {}),
     ...(card.createdIp ? { createdIp: card.createdIp } : {}),
+  };
+}
+
+function adminUniversalInvite(invite) {
+  return {
+    id: invite.id,
+    groupId: invite.groupId,
+    code: formatInviteCode(invite.code),
+    createdAt: invite.createdAt,
+    expiresAt: invite.expiresAt,
+    createdBy: invite.createdBy,
+    usedCount: invite.usedCount,
+    lastUsedAt: invite.lastUsedAt ?? null,
+    revokedAt: invite.revokedAt ?? null,
   };
 }
 
@@ -1283,8 +1312,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (!isValidPhoneSuffix(input.phoneSuffix)) throw badInput('请填写手机号后四位（4 位数字）');
             }
             const inviteCode = purpose === 'register' ? normalizeInviteCode(input.inviteCode) : '';
-            if (purpose === 'register' && (!isValidInviteCode(inviteCode) || !activeInviteUser(store.state, inviteCode))) {
-              throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用，请确认后再发送短信');
+            if (purpose === 'register' && (!isValidInviteCode(inviteCode) || !activeRegistrationInvite(store.state, inviteCode))) {
+              throw invalidInvite();
             }
             await smsAuth.verifyCaptchaTicket(input.captchaVerifyParam);
             assertConnected(context);
@@ -1325,9 +1354,9 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 if (purpose === 'bind') targetUser = assertDraftAuth(draft, auth).user;
                 phone = normalizePhone(input.phone);
               }
-              const invite = purpose === 'register' ? activeInviteUser(draft, inviteCode) : null;
+              const invite = purpose === 'register' ? activeRegistrationInvite(draft, inviteCode) : null;
               if (purpose === 'register' && !invite) {
-                return failHttp(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
+                return failHttp(403, 'INVALID_INVITE', '邀请码无效、已过期或已被撤销');
               }
               const phoneHash = hashPhone(phone);
               if ((purpose === 'bind' || purpose === 'register') &&
@@ -1335,7 +1364,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 return failHttp(409, 'PHONE_ALREADY_BOUND', purpose === 'bind' ? '该手机号已绑定当前账号或其他账号' : '该手机号已绑定其他账号');
               }
               const challengeUserId = purpose === 'register' ? undefined : targetUser.id;
-              const inviterId = invite?.user.id;
+              const inviterId = invite?.user?.id;
               if (purpose !== 'reset') {
                 const rateError = checkSmsSendRate(draft, { phoneHash, ipHash, purpose, userId: challengeUserId, inviterId });
                 if (rateError) return failHttp(rateError.status, rateError.code, rateError.message);
@@ -1461,7 +1490,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               draftUser.keyHash = credentials.keyHash;
               if (credentials.kdf) draftUser.kdf = credentials.kdf;
               delete draftUser.totpPending;
-              rotateInvite(draftUser, draft.users, draft.invitations, Date.now(), draftUser.groupId);
+              rotateInvite(draftUser, draft.users, draft.invitations, Date.now(), draftUser.groupId, draft.universalInvites);
               draft.sessions = draft.sessions.filter((session) => session.userId !== draftUser.id);
               invalidateChallenges(draft, (item) => item.userId === draftUser.id ||
                 (item.purpose === 'reset' && samePhoneHash(item.phoneHash, draftUser.phoneHash)));
@@ -1493,11 +1522,11 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             authLimiter.consume(scopedKey, 5, 60_000);
             req.authRateKeys = [ipKey(req, 'register'), scopedKey];
             const phoneHash = hashPhone(input.phone);
-            if (store.state.users.length >= MAX_USERS || !activeInviteUser(store.state, input.inviteCode) ||
+            if (store.state.users.length >= MAX_USERS || !activeRegistrationInvite(store.state, input.inviteCode) ||
                 store.state.users.some((user) => user.normalizedName === normalizedName)) {
-              const invalidInvite = !activeInviteUser(store.state, input.inviteCode);
-              throw invalidInvite
-                ? new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用')
+              const inviteInvalid = !activeRegistrationInvite(store.state, input.inviteCode);
+              throw inviteInvalid
+                ? invalidInvite()
                 : store.state.users.length >= MAX_USERS
                   ? new HttpError(503, 'USER_QUOTA_EXCEEDED', '用户数量已达到上限')
                   : new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
@@ -1512,9 +1541,8 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             assertConnected(context);
             const result = await mutate(context, (draft) => {
               if (draft.users.length >= MAX_USERS) throw new HttpError(503, 'USER_QUOTA_EXCEEDED', '用户数量已达到上限');
-              const invite = activeInviteUser(draft, input.inviteCode);
-              if (!invite) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效、已过期或已被使用');
-              const inviter = invite.user;
+              const invite = activeRegistrationInvite(draft, input.inviteCode);
+              if (!invite) throw invalidInvite();
               if (draft.users.some((user) => user.normalizedName === normalizedName)) {
                 throw new HttpError(409, 'NAME_TAKEN', '用户名已存在，请更换用户名');
               }
@@ -1524,7 +1552,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const consumed = consumeVerifiedChallenge(draft, { challengeId: input.challengeId, purpose: 'register', phoneHash });
               if (!consumed) throw new HttpError(403, 'SMS_CODE_INVALID', '短信验证码错误或已过期');
               const group = activeGroup(draft, invite.groupId);
-              if (!group) throw new HttpError(403, 'INVALID_INVITE', '邀请码无效或已被使用');
+              if (!group) throw invalidInvite();
               const now = Date.now();
               const user = {
                 id: randomUUID(),
@@ -1544,18 +1572,24 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 challengeId: input.challengeId,
                 ...(consumed.providerMessageId ? { providerMessageId: consumed.providerMessageId } : {}),
               });
-              draft.invitations.push({
-                id: randomUUID(),
-                codeHash: sha256(input.inviteCode),
-                inviterId: inviter.id,
-                inviterName: inviter.name,
-                inviteeId: user.id,
-                inviteeName: user.name,
-                groupId: group.id,
-                usedAt: now,
-              });
-              rotateInvite(inviter, draft.users, draft.invitations, now, invite.groupId);
-              user.inviteCode = generateInviteCode([...draft.users, user], draft.invitations);
+              if (invite.universalInvite) {
+                invite.universalInvite.usedCount += 1;
+                invite.universalInvite.lastUsedAt = now;
+              } else {
+                const inviter = invite.user;
+                draft.invitations.push({
+                  id: randomUUID(),
+                  codeHash: sha256(input.inviteCode),
+                  inviterId: inviter.id,
+                  inviterName: inviter.name,
+                  inviteeId: user.id,
+                  inviteeName: user.name,
+                  groupId: group.id,
+                  usedAt: now,
+                });
+                rotateInvite(inviter, draft.users, draft.invitations, now, invite.groupId, draft.universalInvites);
+              }
+              user.inviteCode = generateInviteCode([...draft.users, user], draft.invitations, draft.universalInvites);
               draft.users.push(user);
               capInvitations(draft);
               return { user: { id: user.id, name: user.name }, group: { id: group.id, name: group.name } };
@@ -1747,7 +1781,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (credentials.kdf) user.kdf = credentials.kdf;
               delete user.totpPending;
               const now = Date.now();
-              rotateInvite(user, draft.users, draft.invitations, now, auth.group.id);
+              rotateInvite(user, draft.users, draft.invitations, now, auth.group.id, draft.universalInvites);
               draft.sessions = draft.sessions.filter((session) => session.userId !== user.id);
               const created = createSession(draft, user, auth.group.id);
               appendAudit(draft, 'password_change', user, {
@@ -1857,7 +1891,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
             }
             await mutate(context, (draft) => {
               const { user, group } = assertDraftAuth(draft, auth);
-              rotateInvite(user, draft.users, draft.invitations, Date.now(), group.id);
+              rotateInvite(user, draft.users, draft.invitations, Date.now(), group.id, draft.universalInvites);
               appendAudit(draft, 'invite_rotate', user, { group, target: user });
               return null;
             });
@@ -1899,7 +1933,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 draft.groups.push(group);
                 appendAudit(draft, 'group_create', user, { group });
                 user.memberships = [...new Set([...membershipIds(user), group.id])];
-                ensureGroupInvite(user, draft.users, draft.invitations, group.id, now);
+                ensureGroupInvite(user, draft.users, draft.invitations, group.id, now, draft.universalInvites);
                 session.groupId = group.id;
                 return group.id;
               });
@@ -1954,7 +1988,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                   detachUserCards(draft, member, groupId);
                   member.memberships = membershipIds(member).filter((id) => id !== groupId);
                   if (member.groupId === groupId) {
-                    migrateDefaultGroup(member, member.memberships[0], draft.users, draft.invitations, now);
+                    migrateDefaultGroup(member, member.memberships[0], draft.users, draft.invitations, now, draft.universalInvites);
                   }
                 }
                 member.groupInvites = (member.groupInvites || []).filter((invite) => invite.groupId !== groupId);
@@ -2118,7 +2152,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 (invitation.inviterId !== userId && invitation.inviteeId !== userId));
               target.memberships = membershipIds(target).filter((id) => id !== groupId);
               if (target.groupId === groupId) {
-                migrateDefaultGroup(target, target.memberships[0], draft.users, draft.invitations);
+                migrateDefaultGroup(target, target.memberships[0], draft.users, draft.invitations, Date.now(), draft.universalInvites);
               } else {
                 target.groupInvites = (target.groupInvites || []).filter((invite) => invite.groupId !== groupId);
               }
@@ -2264,13 +2298,76 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 throw new HttpError(404, 'GROUP_MEMBERSHIP_NOT_FOUND', '用户不属于该分组');
               }
               const now = Date.now();
-              rotateInvite(target, draft.users, draft.invitations, now, groupId);
+              rotateInvite(target, draft.users, draft.invitations, now, groupId, draft.universalInvites);
               appendAudit(draft, 'invite_rotate', user, { group, target });
               const invite = inviteDetails(target, groupId);
               return { inviteCode: formatInviteCode(invite.code), inviteExpiresAt: invite.expiresAt };
             });
             securityLog('admin_invite_rotate', 'success', req);
             sendJson(res, 200, result);
+            return;
+          }
+
+          case '/api/admin/universal-invites': {
+            req.auditEvent = `admin_universal_invite_${req.method.toLowerCase()}`;
+            if (!['GET', 'POST', 'DELETE'].includes(req.method)) throw methodNotAllowed(['GET', 'POST', 'DELETE']);
+            const auth = adminAuth;
+            if (req.method === 'GET') {
+              if ([...new URL(req.url, 'http://localhost').searchParams.keys()].length) throw badInput('查询参数不正确');
+              const universalInvites = (store.state.universalInvites || []).slice()
+                .sort((a, b) => b.createdAt - a.createdAt).map(adminUniversalInvite);
+              sendJson(res, 200, { universalInvites });
+              return;
+            }
+            consumeWrite(req, auth.tokenHash, `admin_universal_invite_${req.method.toLowerCase()}`, 20);
+            const input = await readJson(req, context);
+            if (!isObject(input)) throw badInput();
+            if (req.method === 'DELETE') {
+              const id = validateId(input.id, '万能邀请码 ID');
+              await mutate(context, (draft) => {
+                const { user } = assertDraftAuth(draft, auth);
+                requireAdmin(user);
+                const invite = draft.universalInvites.find((item) => item.id === id);
+                if (!invite) throw new HttpError(404, 'UNIVERSAL_INVITE_NOT_FOUND', '万能邀请码不存在');
+                if (!invite.revokedAt) {
+                  invite.revokedAt = Date.now();
+                  invite.revokedBy = user.id;
+                }
+                return null;
+              });
+              sendJson(res, 200, { revoked: true, id });
+              return;
+            }
+            const groupId = validateId(input.groupId, '分组 ID');
+            if (!Number.isInteger(input.durationMs) || !UNIVERSAL_INVITE_DURATIONS_MS.includes(input.durationMs)) {
+              throw badInput('有效期只能选择 30 分钟、1 小时、3 小时、12 小时、1 天或 3 天');
+            }
+            const result = await mutate(context, (draft) => {
+              const { user } = assertDraftAuth(draft, auth);
+              requireAdmin(user);
+              const group = activeGroup(draft, groupId);
+              if (!group) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
+              if (!Array.isArray(draft.universalInvites)) draft.universalInvites = [];
+              const excess = draft.universalInvites.length - MAX_UNIVERSAL_INVITES + 1;
+              if (excess > 0) {
+                const removable = draft.universalInvites.filter((invite) => invite.revokedAt || invite.expiresAt <= Date.now())
+                  .sort((a, b) => a.createdAt - b.createdAt).slice(0, excess);
+                const removed = new Set(removable.map((invite) => invite.id));
+                draft.universalInvites = draft.universalInvites.filter((invite) => !removed.has(invite.id));
+              }
+              if (draft.universalInvites.length >= MAX_UNIVERSAL_INVITES) {
+                throw new HttpError(409, 'UNIVERSAL_INVITE_LIMIT', '万能邀请码数量已达上限，请先撤销或等待过期');
+              }
+              const now = Date.now();
+              const invite = {
+                id: randomUUID(), groupId, code: generateInviteCode(draft.users, draft.invitations, draft.universalInvites),
+                createdAt: now, expiresAt: now + input.durationMs, createdBy: user.id, usedCount: 0,
+              };
+              draft.universalInvites.push(invite);
+              return invite;
+            });
+            securityLog('admin_universal_invite_create', 'success', req);
+            sendJson(res, 201, { universalInvite: adminUniversalInvite(result) });
             return;
           }
 
@@ -2321,7 +2418,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               const { user, session } = assertDraftAuth(draft, auth);
               if (!hasGroupAccess(user, input.groupId)) throw new HttpError(403, 'GROUP_ACCESS_DENIED', '你尚未加入该分组');
               if (!activeGroup(draft, input.groupId)) throw new HttpError(404, 'GROUP_NOT_FOUND', '分组不存在');
-              ensureGroupInvite(user, draft.users, draft.invitations, input.groupId);
+              ensureGroupInvite(user, draft.users, draft.invitations, input.groupId, Date.now(), draft.universalInvites);
               session.groupId = input.groupId;
               appendAudit(draft, 'group_switch', user, {
                 group: activeGroup(draft, input.groupId), sessionHash: auth.tokenHash, ip: clientIp(req), userAgent: userAgentOf(req),
@@ -2351,7 +2448,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
               if (hasGroupAccess(user, group.id)) throw new HttpError(409, 'GROUP_ALREADY_JOINED', '你已经是该分组成员');
               const now = Date.now();
               user.memberships = [...new Set([...membershipIds(user), group.id])];
-              ensureGroupInvite(user, draft.users, draft.invitations, group.id, now);
+              ensureGroupInvite(user, draft.users, draft.invitations, group.id, now, draft.universalInvites);
               session.groupId = group.id;
               draft.invitations.push({
                 id: randomUUID(),
@@ -2363,7 +2460,7 @@ export async function createApp({ apiOnly = false, dataDir } = {}) {
                 groupId: group.id,
                 usedAt: now,
               });
-              rotateInvite(inviter, draft.users, draft.invitations, now, invite.groupId);
+              rotateInvite(inviter, draft.users, draft.invitations, now, invite.groupId, draft.universalInvites);
               capInvitations(draft);
               return group.id;
             });
