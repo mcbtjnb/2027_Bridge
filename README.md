@@ -57,7 +57,7 @@ npm run dev
 | Vite | `http://127.0.0.1:5173` | 前端开发、热更新 |
 | Node API | `http://127.0.0.1:8787` | 登录、贺卡和实时事件 |
 
-开发与 API 服务默认都只监听回环地址 `127.0.0.1`。在网站处于线上安全维护模式期间，仓库根目录的生产 `index.html` 仍是维护静态页，因此开发模式由 `vite.config.js` 的 `dev-entry-html` 插件把 `/` 映射到开发专用入口 **`index.dev.html`**（生产 `npm run build` 不使用它），且 `scripts/dev.js` 会显式给本地 API 子进程设置 `MAINTENANCE_MODE=false`，所以直接执行 `npm run dev` 即可调试完整前端与 API。`scripts/dev.js` 会把 `HOST`（默认 `127.0.0.1`）同时传给 Node API 和 Vite；`dev.js` 处理 `SIGINT`、`SIGTERM` 和 `SIGHUP`，退出或终端挂断时会清理 API 与 Vite 两个子进程。
+开发与 API 服务默认都只监听回环地址 `127.0.0.1`。开发模式由 `vite.config.js` 的 `dev-entry-html` 插件把 `/` 映射到开发专用入口 **`index.dev.html`**（与生产 `index.html` 一致，生产 `npm run build` 不使用它），且 `scripts/dev.js` 会给本地 API 子进程设置 `MAINTENANCE_MODE=false` 确保本地联调不受线上开关影响，直接执行 `npm run dev` 即可调试完整前端与 API。`scripts/dev.js` 会把 `HOST`（默认 `127.0.0.1`）同时传给 Node API 和 Vite；`dev.js` 处理 `SIGINT`、`SIGTERM` 和 `SIGHUP`，退出或终端挂断时会清理 API 与 Vite 两个子进程。
 
 Vite 已将 `/api` 代理到 `http://127.0.0.1:8787`。`vite.config.js` 还配置了开发期防护：
 
@@ -69,7 +69,7 @@ Vite 已将 `/api` 代理到 `http://127.0.0.1:8787`。`vite.config.js` 还配�
 如需分别启动两个进程：
 
 ```bash
-MAINTENANCE_MODE=false npm run server   # 终端一：API，默认 127.0.0.1:8787（本地维护期调试需显式关闭维护模式）
+npm run server   # 终端一：API，默认 127.0.0.1:8787（代码默认 MAINTENANCE_MODE 开启；本地单独调试 API 时可加 MAINTENANCE_MODE=false）
 npm run dev:client  # 终端二：Vite，默认 127.0.0.1:5173
 ```
 

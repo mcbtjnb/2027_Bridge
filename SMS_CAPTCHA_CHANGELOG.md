@@ -210,3 +210,7 @@
   - Bearer token 存 localStorage 的根因是前端在 GitHub Pages、后端在 FC `fcapp.run` 的跨源架构（不同源无法下发 Cookie），如需消除需独立自定义域名 + 同源反向代理/CDN。
   - **不启用 SRI 固定哈希**：阿里云 `AliyunCaptcha.js` 在固定 URL 原地更新且无官方版本化 URL/固定 SRI，写死哈希会在供应商更新脚本时直接阻断所有短信发码；跨源 iframe 沙箱非官方 SDK 支持的接入形态。维持点击发码才懒加载 + 现有 CSP 白名单。
   - GitHub Pages 不支持自定义响应头（`_headers` 被忽略）：保留首行 `frameGuard.js` 防嵌入缓解；若未来要 HTTP 级 `frame-ancestors`，可直接用支持 `_headers` 的 Cloudflare Pages 等托管现有构建产物（`public/_headers` 已就绪）。
+
+## 12. 正式撤维护上线记录
+
+经用户明确授权撤下安全维护正式上线。根 `index.html` 恢复为生产应用入口（与 `f70f7a2` 及 `index.dev.html` 内容一致），在 FC `bridge-post-2027` 环境变量中显式设置 `MAINTENANCE_MODE=false`（合并保留原有全部环境变量，`deploy-fc.js` 后续部署也会保留该项），撤维护后 `/api/health` 实测 `200`、`/api/auth-config` 返回 `smsEnabled:true` 且 CORS `Access-Control-Allow-Origin: https://mcbtjnb.github.io` 正常。前端经 push 触发 `.github/workflows/pages.yml`（`test` → `build` → `deploy`）发布到 GitHub Pages。
