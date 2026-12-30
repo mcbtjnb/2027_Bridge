@@ -18,6 +18,7 @@ import { installNightEnvironment, createContactShadows, linkPuddleReflection } f
 import { createCardComposer } from './cards/composer.js';
 import { createCardLibrary } from './cards/cardLibrary.js';
 import { NEW_YEAR_AT, newYearPreviewRequested, scheduleNewYearUnlock } from './cards/newYear.js';
+import { createNewYearCountdown } from './cards/countdown.js';
 import { createCardSession } from './auth/session.js';
 import { createAuthUI } from './auth/login.js';
 import { createAdminPanel } from './auth/admin.js';
@@ -162,11 +163,15 @@ function init() {
     if (quietAfter) quietTimer = setTimeout(() => hint.classList.add('is-quiet'), 7000);
   }
 
+  let countdownBadge = null;
   const cardLibrary = createCardLibrary({
     root: app,
-    onOpen: () => showHint('正在查看全部贺卡', false),
-    onClose: () => { needsRender = true; showHint(); },
+    onOpen: () => { countdownBadge?.setSuppressed(true); showHint('正在查看全部贺卡', false); },
+    onClose: () => { needsRender = true; countdownBadge?.setSuppressed(false); showHint(); },
   });
+  if (!previewUnlocked && Date.now() < NEW_YEAR_AT) {
+    countdownBadge = createNewYearCountdown({ root: app });
+  }
   const syncCards = (cards) => {
     kiosk.setCards(cards);
     cardLibrary.update(cards);
@@ -199,8 +204,8 @@ function init() {
   const cardComposer = createCardComposer({
     root: app,
     announce: (message) => { announcement.textContent = message; },
-    onOpen: () => showHint('写下此刻想说的话', false),
-    onClose: () => showHint(),
+    onOpen: () => { countdownBadge?.setSuppressed(true); showHint('写下此刻想说的话', false); },
+    onClose: () => { countdownBadge?.setSuppressed(false); showHint(); },
     onDeliver: async (card) => {
       const current = cardSession?.current;
       if (!current) throw new Error('请先进入分组');
@@ -305,8 +310,8 @@ function init() {
       enterSession(current);
       authUI?.setSession(current);
     },
-    onOpen: () => showHint('正在管理邮局', false),
-    onClose: () => { needsRender = true; showHint(); },
+    onOpen: () => { countdownBadge?.setSuppressed(true); showHint('正在管理邮局', false); },
+    onClose: () => { needsRender = true; countdownBadge?.setSuppressed(false); showHint(); },
   });
 
   authUI = createAuthUI({
@@ -609,6 +614,7 @@ function init() {
     clearTimeout(hintTimer);
     clearTimeout(quietTimer);
     cancelUnlock();
+    countdownBadge?.destroy();
     resizeObserver.disconnect();
     cardSession.destroy();
     adminPanel.destroy();

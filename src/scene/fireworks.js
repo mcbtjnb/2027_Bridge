@@ -232,6 +232,16 @@ export function createFireworks({ coarse = false } = {}) {
       time = 0;
       nextLaunch = 0;
       staticRendered = false;
+      createBurst({ x: -44, y: 56, z: -276, palette: 0, ring: false });
+      createBurst({ x: 48, y: 64, z: -286, palette: 1, ring: true });
+      bursts[0].age = 0.3;
+      bursts[1].age = 0.45;
+      for (let i = 0; i < 4; i += 1) launch();
+      rockets.forEach((rocket, index) => {
+        rocket.age = 0.2 + index * 0.18;
+        rocket.duration = 0.95;
+      });
+      renderFrame();
     },
     resize(pixelRatio) { material.uniforms.uPixelRatio.value = pixelRatio; },
     update(delta, elapsed, reducedMotion) {

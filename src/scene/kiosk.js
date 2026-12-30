@@ -797,7 +797,7 @@ export function createKiosk({ manager, unlocked = false } = {}) {
     m.receiveShadow = false;
     return m;
   };
-  const LOCKED_TEXT = '小屋将在 2027 年 1 月 1 日 0 点开放';
+  const LOCKED_TEXT = '小屋将在 2027 年 1 月 1 日 0 点开放 · 0 点以后可以打开邮局查看贺卡';
   const UNLOCKED_TEXT = '进入小邮局查看新年贺卡';
   const shutterProxy = makeProxy(5.4, 2.2, 0.8, 0, 3.15, 2.3);
   shutterProxy.name = 'kiosk-shutter-hit';
