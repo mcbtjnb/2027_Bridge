@@ -164,13 +164,15 @@ function init() {
   }
 
   let countdownBadge = null;
+  const syncCountdownBadge = (modalOpen = false) => countdownBadge?.setSuppressed(modalOpen || !authenticated || !sceneReady);
   const cardLibrary = createCardLibrary({
     root: app,
-    onOpen: () => { countdownBadge?.setSuppressed(true); showHint('正在查看全部贺卡', false); },
-    onClose: () => { needsRender = true; countdownBadge?.setSuppressed(false); showHint(); },
+    onOpen: () => { syncCountdownBadge(true); showHint('正在查看全部贺卡', false); },
+    onClose: () => { needsRender = true; syncCountdownBadge(false); showHint(); },
   });
   if (!previewUnlocked && Date.now() < NEW_YEAR_AT) {
     countdownBadge = createNewYearCountdown({ root: app });
+    countdownBadge.setSuppressed(true);
   }
   const syncCards = (cards) => {
     kiosk.setCards(cards);
@@ -204,8 +206,8 @@ function init() {
   const cardComposer = createCardComposer({
     root: app,
     announce: (message) => { announcement.textContent = message; },
-    onOpen: () => { countdownBadge?.setSuppressed(true); showHint('写下此刻想说的话', false); },
-    onClose: () => { countdownBadge?.setSuppressed(false); showHint(); },
+    onOpen: () => { syncCountdownBadge(true); showHint('写下此刻想说的话', false); },
+    onClose: () => { syncCountdownBadge(false); showHint(); },
     onDeliver: async (card) => {
       const current = cardSession?.current;
       if (!current) throw new Error('请先进入分组');
@@ -269,6 +271,7 @@ function init() {
     adminPanel?.setSession(current);
     needsRender = true;
     syncEntrance();
+    syncCountdownBadge();
   }
 
   function leaveSession() {
@@ -282,6 +285,7 @@ function init() {
     cardComposer.setUsername('河畔来信者');
     cardLibrary.close();
     authUI?.setSession(null);
+    syncCountdownBadge();
     needsRender = true;
     syncEntrance();
   }
@@ -310,8 +314,8 @@ function init() {
       enterSession(current);
       authUI?.setSession(current);
     },
-    onOpen: () => { countdownBadge?.setSuppressed(true); showHint('正在管理邮局', false); },
-    onClose: () => { needsRender = true; countdownBadge?.setSuppressed(false); showHint(); },
+    onOpen: () => { syncCountdownBadge(true); showHint('正在管理邮局', false); },
+    onClose: () => { needsRender = true; syncCountdownBadge(false); showHint(); },
   });
 
   authUI = createAuthUI({
@@ -594,6 +598,7 @@ function init() {
         label.classList.add('is-ready');
         hint.classList.add('is-ready');
         syncEntrance();
+        syncCountdownBadge();
         showHint();
         setTimeout(() => { loading.style.display = 'none'; }, 550);
       }

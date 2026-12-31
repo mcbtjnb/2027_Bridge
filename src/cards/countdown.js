@@ -65,7 +65,7 @@ export function createNewYearCountdown({ root, target = NEW_YEAR_AT }) {
     lastKey = next.time;
     label.textContent = '距离 2027 年元旦还有';
     time.textContent = next.time;
-    note.textContent = '0 点以后可以打开邮局查看贺卡（按本机时间）';
+    note.textContent = '0 点以后可以打开邮局查看贺卡';
   }
 
   const tickInterval = setInterval(tick, 200);

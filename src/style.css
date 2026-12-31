@@ -169,12 +169,13 @@ canvas {
 
 .ny-countdown {
   position: absolute;
-  top: max(8px, calc(env(safe-area-inset-top, 0px) + 6px));
-  left: max(10px, env(safe-area-inset-left, 0px));
+  top: max(10px, calc(env(safe-area-inset-top, 0px) + 8px));
+  left: max(12px, env(safe-area-inset-left, 0px));
   z-index: 85;
   width: max-content;
-  max-width: calc(100vw - 148px);
-  padding: 7px 13px 8px;
+  max-width: calc(100vw - 152px);
+  overflow: hidden;
+  padding: 8px 12px 9px;
   border: 1px solid rgb(214 184 132 / 28%);
   border-radius: 14px;
   color: #eaf2f8;
@@ -187,7 +188,7 @@ canvas {
   pointer-events: none;
   user-select: none;
   -webkit-user-select: none;
-  transition: opacity 900ms ease;
+  transition: opacity 900ms ease, visibility 300ms;
 }
 
 .ny-countdown[hidden] { display: none; }
@@ -196,7 +197,7 @@ canvas {
   color: #b9cfe0;
   font-size: 10px;
   line-height: 14px;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   white-space: nowrap;
 }
 
@@ -204,21 +205,21 @@ canvas {
   margin-top: 1px;
   color: #f5d79f;
   font-family: "Montserrat", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 20px;
+  font-size: 21px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  line-height: 24px;
-  letter-spacing: 0.06em;
+  line-height: 26px;
+  letter-spacing: 0.05em;
   white-space: nowrap;
 }
 
 .ny-countdown-note {
   margin-top: 2px;
   color: #d7e5ef;
-  font-size: 10px;
-  line-height: 13px;
-  letter-spacing: 0.03em;
-  white-space: nowrap;
+  font-size: 11px;
+  line-height: 15px;
+  letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
 }
 
 .ny-countdown.is-open {
@@ -229,6 +230,7 @@ canvas {
 .ny-countdown.is-open .ny-countdown-time {
   font-size: 15px;
   line-height: 22px;
+  white-space: normal;
 }
 
 .ny-countdown.is-suppressed {
@@ -238,20 +240,21 @@ canvas {
 
 .ny-countdown.is-fading { opacity: 0; }
 
-#app.has-countdown #scene-label { top: max(84px, calc(env(safe-area-inset-top, 0px) + 78px)); }
+#app.has-countdown #scene-label { top: max(92px, calc(env(safe-area-inset-top, 0px) + 88px)); }
 
-@media (min-width: 901px) and (min-height: 701px) {
+@media (min-width: 901px) {
   .ny-countdown {
     top: max(14px, calc(env(safe-area-inset-top, 0px) + 10px));
     left: 50%;
     transform: translateX(-50%);
     min-width: 300px;
+    max-width: min(92vw, 460px);
     padding: 9px 24px 10px;
     text-align: center;
   }
   .ny-countdown-label { font-size: 11px; }
   .ny-countdown-time { font-size: 26px; line-height: 30px; }
-  .ny-countdown-note { font-size: 11px; line-height: 15px; }
+  .ny-countdown-note { font-size: 11px; line-height: 15px; white-space: nowrap; }
   #app.has-countdown #scene-label { top: max(24px, env(safe-area-inset-top, 0px)); }
 }
 
